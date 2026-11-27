@@ -1,0 +1,619 @@
+name: Build DeSmuME-2015 V1 (ARMv7 JIT + Bottom-Only 320x240 SWAR + 1:1 Pointer Touch + 60Hz Audio)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+concurrency:
+  group: desmume2015-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Clone Current libretro/desmume2015 Master
+        run: |
+          rm -rf desmume_src build_desmume_v1_report.txt build_desmume_v1.log
+          git clone --depth 1 https://github.com/libretro/desmume2015.git desmume_src
+          cd desmume_src
+          echo "=== UPSTREAM DESMUME2015 BASE COMMIT ===" > ../build_desmume_v1_report.txt
+          git log -1 --format="%H (%ci) %s" >> ../build_desmume_v1_report.txt
+
+      - name: Apply DeSmuME V1 Patches (ARMv7 JIT + Top-Screen GPU Skip + 320x240 SWAR + 1:1 Touch + GLIBC<=2.17)
+        run: |
+          cd desmume_src/desmume
+          python3 - << 'EOF'
+          import os
+          import re
+
+          report_lines = []
+          def log_msg(msg):
+              print(msg)
+              report_lines.append(msg)
+
+          def find_matching_brace(text, open_idx):
+              assert text[open_idx] == "{", f"Expected '{{' at {open_idx}"
+              depth = 0
+              for idx in range(open_idx, len(text)):
+                  ch = text[idx]
+                  if ch == "{":
+                      depth += 1
+                  elif ch == "}":
+                      depth -= 1
+                      if depth == 0:
+                          return idx
+              raise AssertionError("Unmatched '{' in C/C++ source")
+
+          # 1A. Export ONLY libretro API entry points under -fvisibility=hidden
+          lr_patched = 0
+          for root, _, files in os.walk("src"):
+              for fn in files:
+                  if fn == "libretro.h":
+                      p = os.path.join(root, fn)
+                      with open(p, "r") as f:
+                          txt = f.read()
+                      txt = (
+                          "#if defined(__GNUC__) && __GNUC__ >= 4\n"
+                          "#pragma GCC visibility push(default)\n"
+                          "#endif\n"
+                          + txt +
+                          "\n#if defined(__GNUC__) && __GNUC__ >= 4\n"
+                          "#pragma GCC visibility pop\n"
+                          "#endif\n"
+                      )
+                      with open(p, "w") as f:
+                          f.write(txt)
+                      lr_patched += 1
+          assert lr_patched >= 1, "Could not find libretro.h under desmume/src"
+
+          # 1B. Patch Makefile.libretro: Cortex-A9 VFPv3-D16 softfp + --gc-sections + GLIBC<=2.17 float-math wraps
+          mk_p = "Makefile.libretro"
+          with open(mk_p, "r") as f:
+              mk = f.read()
+
+          assert "LIBS := -lpthread" in mk, "Could not find LIBS := -lpthread in Makefile.libretro"
+          mk = mk.replace("LIBS := -lpthread", "LIBS := -lpthread -lm", 1)
+
+          old_shared = "SHARED := -shared -Wl,--no-undefined -Wl,--version-script=$(CORE_DIR)/libretro/link.T"
+          new_shared = (
+              "SHARED := -shared -Wl,--no-undefined -Wl,--gc-sections -Wl,-Bsymbolic -Wl,-Bsymbolic-functions "
+              "-Wl,--version-script=$(CORE_DIR)/libretro/link.T "
+              "-Wl,--wrap=powf -Wl,--wrap=expf -Wl,--wrap=logf -Wl,--wrap=exp2f -Wl,--wrap=log2f "
+              "-static-libstdc++ -static-libgcc"
+          )
+          assert old_shared in mk, "Could not find SHARED := line in Makefile.libretro"
+          mk = mk.replace(old_shared, new_shared, 1)
+
+          opt_inj = (
+              "\n# V1 LeapsterGS Cortex-A9 (non-NEON VFPv3-D16 softfp + hidden visibility + GLIBC<=2.17 math safety)\n"
+              "LEAP_OPT := -march=armv7-a -mcpu=cortex-a9 -mtune=cortex-a9 -mfpu=vfpv3-d16 -mfloat-abi=softfp -marm \\\n"
+              "   -mno-unaligned-access -fvisibility=hidden -O3 -fomit-frame-pointer -fno-math-errno -fno-trapping-math \\\n"
+              "   -funsafe-math-optimizations -fno-strict-aliasing -fno-delete-null-pointer-checks -fno-plt \\\n"
+              "   -fno-semantic-interposition -ffunction-sections -fdata-sections \\\n"
+              "   -fno-builtin-powf -fno-builtin-expf -fno-builtin-logf -fno-builtin-exp2f -fno-builtin-log2f \\\n"
+              "   -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -fno-stack-protector -DNDEBUG\n"
+              "CFLAGS   += $(LEAP_OPT)\n"
+              "CXXFLAGS += $(LEAP_OPT) -fvisibility-inlines-hidden -Wno-narrowing\n"
+              "src/GPU.o src/SPU.o src/rasterize.o src/gfx3d.o src/texcache.o src/matrix.o src/libretro/libretro.o: CXXFLAGS += -munaligned-access\n\n"
+          )
+          m_objout = re.search(r"^OBJOUT\s*=\s*-o\b", mk, flags=re.M)
+          assert m_objout is not None, "Could not find OBJOUT = -o in Makefile.libretro"
+          mk = mk[:m_objout.start()] + opt_inj + mk[m_objout.start():]
+          with open(mk_p, "w") as f:
+              f.write(mk)
+          log_msg(f"SUCCESS 1: Patched {lr_patched} libretro.h + Makefile.libretro (Cortex-A9 ARMv7 JIT + GLIBC<=2.17 math wraps + --gc-sections)!")
+
+          # 2. Short-circuit per-microsecond Wi-Fi polling in src/wifi.cpp
+          wifi_p = "src/wifi.cpp"
+          if os.path.exists(wifi_p):
+              with open(wifi_p, "r") as f:
+                  wf = f.read()
+              m_wf = re.search(r"\bvoid\s+WIFI_usTrigger\s*\([^;{}]*\)\s*\{", wf)
+              if m_wf:
+                  b_idx = wf.index("{", m_wf.start())
+                  wf = wf[:b_idx + 1] + "\n\treturn;" + wf[b_idx + 1:]
+                  with open(wifi_p, "w") as f:
+                      f.write(wf)
+                  log_msg("SUCCESS 2: Short-circuited WIFI_usTrigger() polling in src/wifi.cpp!")
+
+          # 3A. Skip Top-Screen 2D scanline rendering (screen->offset == 0) & time Bottom-Screen 2D in src/GPU.cpp
+          with open("src/GPU.h", "r") as f:
+              gpu_h = f.read()
+          has_dispcap = ("dispCapCnt" in gpu_h and "enabled" in gpu_h)
+
+          gpu_p = "src/GPU.cpp"
+          with open(gpu_p, "r") as f:
+              gpu_cpp = f.read()
+
+          m_grl = re.search(
+              r"\bvoid\s+GPU_RenderLine\s*\(\s*NDS_Screen\s*\*\s*(\w+)\s*,\s*u16\s+(\w+)\s*,\s*bool\s+(\w+)\s*\)\s*\{",
+              gpu_cpp
+          )
+          assert m_grl is not None, "Could not find GPU_RenderLine in src/GPU.cpp"
+          scr_var, line_var, skip_var = m_grl.group(1), m_grl.group(2), m_grl.group(3)
+          grl_b = gpu_cpp.index("{", m_grl.start())
+
+          gpu_hdr = (
+              "#include <stdint.h>\n"
+              'extern "C" { uint64_t leap_nds_us(void); void leap_nds_add_gpu2d(uint32_t dt_us); }\n'
+              "struct LeapNdsGpu2dScope {\n"
+              "\tuint64_t _t0;\n"
+              "\tLeapNdsGpu2dScope() : _t0(leap_nds_us()) {}\n"
+              "\t~LeapNdsGpu2dScope() { leap_nds_add_gpu2d((uint32_t)(leap_nds_us() - _t0)); }\n"
+              "};\n"
+          )
+          fast_ret = f"if (!MainScreen.gpu->dispCapCnt.enabled) return;\n\t\t" if has_dispcap else ""
+          grl_inj = (
+              f"\n\tif ({scr_var}->offset == 0) {{\n"
+              f"\t\t{skip_var} = true;\n"
+              f"\t\t{fast_ret}"
+              f"\t}}\n"
+              f"\tLeapNdsGpu2dScope _lg2d;\n"
+          )
+          gpu_cpp = gpu_hdr + gpu_cpp[:grl_b + 1] + grl_inj + gpu_cpp[grl_b + 1:]
+          with open(gpu_p, "w") as f:
+              f.write(gpu_cpp)
+          log_msg(f"SUCCESS 3A: Patched GPU_RenderLine in src/GPU.cpp (Top-Screen offset==0 skip, dispCapCnt guard={has_dispcap})!")
+
+          # 3B. Skip 3D rasterization when Engine A is on Top Screen (MainScreen.offset == 0) & time 3D in src/gfx3d.cpp
+          g3d_p = "src/gfx3d.cpp"
+          with open(g3d_p, "r") as f:
+              g3d = f.read()
+          m_vbe = re.search(r"\bvoid\s+gfx3d_VBlankEndFrame\s*\(\s*bool\s+(\w+)\s*\)\s*\{", g3d)
+          assert m_vbe is not None, "Could not find gfx3d_VBlankEndFrame in src/gfx3d.cpp"
+          sk3d_var = m_vbe.group(1)
+          vbe_b = g3d.index("{", m_vbe.start())
+          g3d_hdr = (
+              "#include <stdint.h>\n"
+              'extern "C" { uint64_t leap_nds_us(void); void leap_nds_add_gpu3d(uint32_t dt_us); }\n'
+              "struct LeapNdsGpu3dScope {\n"
+              "\tuint64_t _t0;\n"
+              "\tLeapNdsGpu3dScope() : _t0(leap_nds_us()) {}\n"
+              "\t~LeapNdsGpu3dScope() { leap_nds_add_gpu3d((uint32_t)(leap_nds_us() - _t0)); }\n"
+              "};\n"
+          )
+          cap_cond = " && !MainScreen.gpu->dispCapCnt.enabled" if has_dispcap else ""
+          vbe_inj = (
+              f"\n\tif (MainScreen.offset == 0{cap_cond}) {sk3d_var} = true;\n"
+              f"\tLeapNdsGpu3dScope _lg3d;\n"
+          )
+          g3d = g3d_hdr + g3d[:vbe_b + 1] + vbe_inj + g3d[vbe_b + 1:]
+          with open(g3d_p, "w") as f:
+              f.write(g3d)
+          log_msg("SUCCESS 3B: Patched gfx3d_VBlankEndFrame in src/gfx3d.cpp (Top-Screen 3D skip + telemetry)!")
+
+          # 3C. Time SPU audio mixing in src/SPU.cpp
+          spu_p = "src/SPU.cpp"
+          with open(spu_p, "r") as f:
+              spu_cpp = f.read()
+          m_spu = re.search(r"\bvoid\s+SPU_Emulate_user\s*\([^;{}]*\)\s*\{", spu_cpp)
+          assert m_spu is not None, "Could not find SPU_Emulate_user in src/SPU.cpp"
+          spu_b = spu_cpp.index("{", m_spu.start())
+          spu_hdr = (
+              "#include <stdint.h>\n"
+              'extern "C" { uint64_t leap_nds_us(void); void leap_nds_add_spu(uint32_t dt_us); }\n'
+              "struct LeapNdsSpuScope {\n"
+              "\tuint64_t _t0;\n"
+              "\tLeapNdsSpuScope() : _t0(leap_nds_us()) {}\n"
+              "\t~LeapNdsSpuScope() { leap_nds_add_spu((uint32_t)(leap_nds_us() - _t0)); }\n"
+              "};\n"
+          )
+          spu_cpp = spu_hdr + spu_cpp[:spu_b + 1] + "\n\tLeapNdsSpuScope _lspu;\n" + spu_cpp[spu_b + 1:]
+          with open(spu_p, "w") as f:
+              f.write(spu_cpp)
+          log_msg("SUCCESS 3C: Hooked SPU_Emulate_user() in src/SPU.cpp!")
+
+          # 4. Inspect TCommonSettings fields in src/NDSSystem.h for 100% safe JIT & fast settings enforcement
+          with open("src/NDSSystem.h", "r") as f:
+              nds_h = f.read()
+          assert "use_jit" in nds_h and "jit_max_block_size" in nds_h, "Missing JIT fields in src/NDSSystem.h"
+
+          fast_cfg_lines = [
+              "#ifdef HAVE_JIT",
+              "   CommonSettings.use_jit = g_leap_allow_jit;",
+              "   if (CommonSettings.jit_max_block_size < 32 || CommonSettings.jit_max_block_size > 64)",
+              "      CommonSettings.jit_max_block_size = 32;",
+              "#endif",
+          ]
+          for field_name, val_expr in [
+              ("GFX3D_EdgeMark", "false"),
+              ("GFX3D_Fog", "false"),
+              ("GFX3D_HighResolutionInterpolateColor", "false"),
+              ("spu_advanced", "false"),
+              ("cheatsDisable", "true"),
+          ]:
+              if field_name in nds_h:
+                  fast_cfg_lines.append(f"   CommonSettings.{field_name} = {val_expr};")
+          if "spuInterpolationMode" in nds_h and "SPUInterpolation_Linear" in open("src/SPU.h").read():
+              fast_cfg_lines.append("   CommonSettings.spuInterpolationMode = SPUInterpolation_Linear;")
+          fast_cfg_block = "\n".join(fast_cfg_lines) + "\n"
+
+          # 5. Patch src/libretro/libretro.cpp:
+          #    - GLIBC<=2.17 float math wrappers (__wrap_powf/expf/logf/exp2f/log2f)
+          #    - SWAR 256x192 -> 320x240 BGR555 -> RGB565 Bottom-Screen blitter (bypassing SwapScreen & crosshair)
+          #    - ScummVM-style 1:1 RETRO_DEVICE_POINTER touch mapping [-0x7FFF..+0x7FFF] -> [0..255, 0..191]
+          #    - Hardware-calibrated 44.1kHz -> 41.57kHz resampler (step_fp = 69530) for LeapsterGS nx_i2s
+          #    - 1 Hz sub-millisecond telemetry logger (/tmp/nds_telemetry.log)
+          lr_p = "src/libretro/libretro.cpp"
+          with open(lr_p, "r") as f:
+              lr = f.read()
+
+          # Ensure "jit" is the default first option for desmume_cpu_mode in core options
+          lr = re.sub(
+              r'("desmume_cpu_mode"\s*,\s*"[^"]*;\s*)interpreter\|jit(")',
+              r'\1jit|interpreter\2',
+              lr
+          )
+
+          # Suppress dynamic SET_GEOMETRY calls so RetroArch stays locked to 320x240
+          lr = lr.replace(
+              "environ_cb(RETRO_ENVIRONMENT_SET_GEOMETRY,",
+              "(0 && environ_cb(RETRO_ENVIRONMENT_SET_GEOMETRY,"
+          )
+
+          # Bypass redundant 256x192 SwapScreen & pointer crosshair drawing
+          for fn_noop in ["DrawPointer", "DrawPointerHybrid", "SwapScreen", "SwapScreenLarge", "SwapScreenSmall"]:
+              m_fn = re.search(rf"\bstatic\s+void\s+{fn_noop}\s*\([^;{{}}]*\)\s*\{{", lr)
+              if m_fn:
+                  b_i = lr.index("{", m_fn.start())
+                  lr = lr[:b_i + 1] + " return; " + lr[b_i + 1:]
+
+          leap_runtime_cpp = (
+              "#include <stdio.h>\n"
+              "#include <stdint.h>\n"
+              "#include <string.h>\n"
+              "#include <math.h>\n"
+              "#include <time.h>\n"
+              "#ifndef CLOCK_MONOTONIC\n"
+              "#define CLOCK_MONOTONIC 1\n"
+              "#endif\n\n"
+              'extern "C" {\n'
+              "float __wrap_powf(float x, float y) { return (float)pow((double)x, (double)y); }\n"
+              "float __wrap_expf(float x) { return (float)exp((double)x); }\n"
+              "float __wrap_logf(float x) { return (float)log((double)x); }\n"
+              "float __wrap_exp2f(float x) { return (float)exp((double)x * 0.69314718055994530942); }\n"
+              "float __wrap_log2f(float x) { return (float)(log((double)x) * 1.44269504088896340736); }\n\n"
+              "uint64_t leap_nds_us(void) {\n"
+              "   struct timespec ts;\n"
+              "   clock_gettime(CLOCK_MONOTONIC, &ts);\n"
+              "   return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)(ts.tv_nsec / 1000ULL);\n"
+              "}\n"
+              "}\n\n"
+              "static bool g_leap_allow_jit = true;\n"
+              "static retro_video_refresh_t g_leap_orig_vid = NULL;\n"
+              "static retro_audio_sample_batch_t g_leap_orig_aud = NULL;\n"
+              "static uint16_t g_leap_fb320[320 * 240] __attribute__((aligned(16)));\n"
+              "static int16_t g_rs_out[1024 * 2] __attribute__((aligned(16)));\n"
+              "static uint32_t s_rs_pos = 0;\n"
+              "static int s_rs_prev_l = 0, s_rs_prev_r = 0;\n\n"
+              "static FILE *g_ntfp = NULL;\n"
+              "static uint64_t g_n_win_u = 0, g_n_pre_u = 0, g_n_emu_u = 0, g_n_exec_u = 0;\n"
+              "static uint32_t g_n_sec = 0, g_n_fps = 0, g_n_vreal = 0, g_n_vskp = 0;\n"
+              "static uint32_t g_n_gpu2d_u = 0, g_n_gpu3d_u = 0, g_n_spu_u = 0;\n"
+              "static uint32_t g_n_blt_u = 0, g_n_vcb_u = 0, g_n_blk_u = 0, g_n_in_aud_f = 0;\n"
+              "static int g_leap_tch_x = -1, g_leap_tch_y = -1, g_leap_tch_down = 0;\n\n"
+              'extern "C" {\n'
+              "void leap_nds_add_gpu2d(uint32_t dt_us) { g_n_gpu2d_u += dt_us; }\n"
+              "void leap_nds_add_gpu3d(uint32_t dt_us) { g_n_gpu3d_u += dt_us; }\n"
+              "void leap_nds_add_spu(uint32_t dt_us)   { g_n_spu_u += dt_us; }\n"
+              "}\n\n"
+              "static inline uint32_t leap_bgr555_to_rgb565_x2(uint32_t x) {\n"
+              "   uint32_t r = (x & 0x001F001Fu) << 11;\n"
+              "   uint32_t g = ((x & 0x03E003E0u) << 1) | ((x & 0x02000200u) >> 4);\n"
+              "   uint32_t b = (x & 0x7C007C00u) >> 10;\n"
+              "   return r | g | b;\n"
+              "}\n"
+              "static inline uint16_t leap_rgb565_avg1(uint16_t a, uint16_t b) {\n"
+              "   return (uint16_t)((a & b) + (((a ^ b) & 0xF7DEu) >> 1));\n"
+              "}\n"
+              "static inline uint32_t leap_rgb565_avg2(uint32_t a, uint32_t b) {\n"
+              "   return (a & b) + (((a ^ b) & 0xF7DEF7DEu) >> 1);\n"
+              "}\n"
+              "static inline void leap_blit_row_256_to_320(uint32_t * __restrict__ d32, const uint32_t * __restrict__ s32) {\n"
+              "   for (unsigned blk = 0; blk < 32u; ++blk, s32 += 4, d32 += 5) {\n"
+              "      uint32_t c01 = leap_bgr555_to_rgb565_x2(s32[0]);\n"
+              "      uint32_t c23 = leap_bgr555_to_rgb565_x2(s32[1]);\n"
+              "      uint32_t c45 = leap_bgr555_to_rgb565_x2(s32[2]);\n"
+              "      uint32_t c67 = leap_bgr555_to_rgb565_x2(s32[3]);\n"
+              "      uint32_t m12 = leap_rgb565_avg1((uint16_t)(c01 >> 16), (uint16_t)c23);\n"
+              "      uint32_t m56 = leap_rgb565_avg1((uint16_t)(c45 >> 16), (uint16_t)c67);\n"
+              "      d32[0] = c01;\n"
+              "      d32[1] = m12 | (c23 << 16);\n"
+              "      d32[2] = (c23 >> 16) | (c45 << 16);\n"
+              "      d32[3] = (c45 >> 16) | (m56 << 16);\n"
+              "      d32[4] = c67;\n"
+              "   }\n"
+              "}\n"
+              "static void leap_blit_256x192_to_320x240_rgb565(uint16_t * __restrict__ dst, const uint16_t * __restrict__ src) {\n"
+              "   for (unsigned yb = 0; yb < 48u; ++yb) {\n"
+              "      const uint32_t *s_row = (const uint32_t *)(src + yb * 4u * 256u);\n"
+              "      uint32_t *d0 = (uint32_t *)(dst + (yb * 5u + 0u) * 320u);\n"
+              "      uint32_t *d1 = d0 + 160;\n"
+              "      uint32_t *d2 = d1 + 160;\n"
+              "      uint32_t *d3 = d2 + 160;\n"
+              "      uint32_t *d4 = d3 + 160;\n"
+              "      leap_blit_row_256_to_320(d0, s_row + 0);\n"
+              "      leap_blit_row_256_to_320(d1, s_row + 128);\n"
+              "      leap_blit_row_256_to_320(d3, s_row + 256);\n"
+              "      leap_blit_row_256_to_320(d4, s_row + 384);\n"
+              "      for (unsigned x = 0; x < 160u; x += 4u) {\n"
+              "         d2[x + 0] = leap_rgb565_avg2(d1[x + 0], d3[x + 0]);\n"
+              "         d2[x + 1] = leap_rgb565_avg2(d1[x + 1], d3[x + 1]);\n"
+              "         d2[x + 2] = leap_rgb565_avg2(d1[x + 2], d3[x + 2]);\n"
+              "         d2[x + 3] = leap_rgb565_avg2(d1[x + 3], d3[x + 3]);\n"
+              "      }\n"
+              "   }\n"
+              "}\n\n"
+              "static void leap_nds_open_log(void) {\n"
+              "   if (!g_ntfp) {\n"
+              '      g_ntfp = fopen("/tmp/nds_telemetry.log", "w");\n'
+              "      if (g_ntfp) {\n"
+              '         fprintf(g_ntfp, "=== DeSmuME-2015 LeapsterGS V1 (ARMv7 JIT + Bottom-Only 320x240 SWAR + 1:1 Pointer Touch + 60Hz Audio) ===\\n");\n'
+              '         fprintf(g_ntfp, "sec | wall | emu_ms | fps | r/skp | jit/blk | btm_eng | cpu_ms | gpu2d | gpu3d | spu_ms | blt_ms | vcb_ms | aud_ms | blk_ms | touch\\n");\n'
+              "         fflush(g_ntfp);\n"
+              "      }\n"
+              "   }\n"
+              "}\n\n"
+              "static void leap_nds_vid_cb(const void *data, unsigned width, unsigned height, size_t pitch) {\n"
+              "   (void)width; (void)height; (void)pitch;\n"
+              "   if (!g_leap_orig_vid) return;\n"
+              "   if (data == NULL) {\n"
+              "      g_n_vskp++;\n"
+              "      uint64_t t0 = leap_nds_us();\n"
+              "      g_leap_orig_vid(NULL, 320, 240, 640);\n"
+              "      g_n_vcb_u += (uint32_t)(leap_nds_us() - t0);\n"
+              "      return;\n"
+              "   }\n"
+              "   g_n_vreal++;\n"
+              "   uint64_t tb = leap_nds_us();\n"
+              "   const uint16_t *btm_src = ((const uint16_t *)(const void *)GPU_screen) + (256 * 192);\n"
+              "   leap_blit_256x192_to_320x240_rgb565(g_leap_fb320, btm_src);\n"
+              "   uint64_t tv = leap_nds_us();\n"
+              "   g_n_blt_u += (uint32_t)(tv - tb);\n"
+              "   g_leap_orig_vid(g_leap_fb320, 320, 240, 640);\n"
+              "   g_n_vcb_u += (uint32_t)(leap_nds_us() - tv);\n"
+              "}\n\n"
+              "static size_t leap_nds_aud_cb(const int16_t *data, size_t frames) {\n"
+              "   if (!g_leap_orig_aud || !data || frames == 0) return frames;\n"
+              "   uint32_t in_f = (uint32_t)frames;\n"
+              "   g_n_in_aud_f += in_f;\n"
+              "   const uint32_t step_fp = 69530U;\n"
+              "   uint32_t in_pos = s_rs_pos;\n"
+              "   uint32_t idx = in_pos >> 16;\n"
+              "   uint64_t blk_tot = 0;\n"
+              "   while (idx < in_f) {\n"
+              "      uint32_t out_f = 0;\n"
+              "      while (idx < in_f && out_f < 1020U) {\n"
+              "         uint32_t frac = in_pos & 0xFFFFU;\n"
+              "         int l0 = (idx == 0U) ? s_rs_prev_l : (int)data[(idx - 1U) * 2U];\n"
+              "         int r0 = (idx == 0U) ? s_rs_prev_r : (int)data[(idx - 1U) * 2U + 1U];\n"
+              "         int l1 = (int)data[idx * 2U];\n"
+              "         int r1 = (int)data[idx * 2U + 1U];\n"
+              "         g_rs_out[out_f * 2U]     = (int16_t)(l0 + (((l1 - l0) * (int)frac) >> 16));\n"
+              "         g_rs_out[out_f * 2U + 1U] = (int16_t)(r0 + (((r1 - r0) * (int)frac) >> 16));\n"
+              "         out_f++;\n"
+              "         in_pos += step_fp;\n"
+              "         idx = in_pos >> 16;\n"
+              "      }\n"
+              "      if (out_f > 0U) {\n"
+              "         uint64_t t0 = leap_nds_us();\n"
+              "         g_leap_orig_aud(g_rs_out, out_f);\n"
+              "         blk_tot += leap_nds_us() - t0;\n"
+              "      }\n"
+              "   }\n"
+              "   s_rs_prev_l = (int)data[(in_f - 1U) * 2U];\n"
+              "   s_rs_prev_r = (int)data[(in_f - 1U) * 2U + 1U];\n"
+              "   s_rs_pos = in_pos - (in_f << 16);\n"
+              "   g_n_blk_u += (uint32_t)blk_tot;\n"
+              "   return frames;\n"
+              "}\n\n"
+              "static void leap_nds_update_touch(void) {\n"
+              "   if (!input_cb) return;\n"
+              "   int16_t pressed = input_cb(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_PRESSED);\n"
+              "   if (pressed) {\n"
+              "      int16_t px = input_cb(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_X);\n"
+              "      int16_t py = input_cb(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_Y);\n"
+              "      int tx = ((int)px + 0x7FFF) * 256 / 0xFFFF;\n"
+              "      int ty = ((int)py + 0x7FFF) * 192 / 0xFFFF;\n"
+              "      if (tx < 0) tx = 0; else if (tx > 255) tx = 255;\n"
+              "      if (ty < 0) ty = 0; else if (ty > 191) ty = 191;\n"
+              "      TouchX = tx;\n"
+              "      TouchY = ty;\n"
+              "      touchEnabled = true;\n"
+              "      g_leap_tch_x = tx;\n"
+              "      g_leap_tch_y = ty;\n"
+              "      g_leap_tch_down = 1;\n"
+              "      NDS_setTouchPos((u16)tx, (u16)ty);\n"
+              "   } else if (touchEnabled || g_leap_tch_down) {\n"
+              "      touchEnabled = false;\n"
+              "      g_leap_tch_down = 0;\n"
+              "      NDS_releaseTouch();\n"
+              "   }\n"
+              "}\n\n"
+              "static void leap_nds_pre(void) {\n"
+              "   g_n_pre_u = leap_nds_us();\n"
+              "   if (!g_n_win_u) {\n"
+              "      leap_nds_open_log();\n"
+              "      g_n_win_u = g_n_pre_u;\n"
+              "   }\n"
+              "}\n\n"
+              "static void leap_nds_post(void) {\n"
+              "   uint64_t u = leap_nds_us();\n"
+              "   if (g_n_pre_u && u > g_n_pre_u) g_n_emu_u += (u - g_n_pre_u);\n"
+              "   g_n_fps++;\n"
+              "   if (u - g_n_win_u >= 1000000ULL) {\n"
+              "      g_n_sec++;\n"
+              "      uint32_t wm = (uint32_t)((u - g_n_win_u) / 1000ULL);\n"
+              "      uint32_t emu_m = (uint32_t)(g_n_emu_u / 1000ULL);\n"
+              "      uint32_t cpu_u = (g_n_exec_u > (g_n_gpu2d_u + g_n_gpu3d_u)) ? (uint32_t)(g_n_exec_u - g_n_gpu2d_u - g_n_gpu3d_u) : 0U;\n"
+              "      if (g_ntfp && g_n_sec <= 600) {\n"
+              "         char rbuf[16], jbuf[16], tbuf[16];\n"
+              '         snprintf(rbuf, sizeof(rbuf), "%u/%u", g_n_vreal, g_n_vskp);\n'
+              '         snprintf(jbuf, sizeof(jbuf), "%d/%u", (int)CommonSettings.use_jit, (unsigned)CommonSettings.jit_max_block_size);\n'
+              "         if (g_leap_tch_down)\n"
+              '            snprintf(tbuf, sizeof(tbuf), "%d,%d", g_leap_tch_x, g_leap_tch_y);\n'
+              "         else\n"
+              '            snprintf(tbuf, sizeof(tbuf), "-");\n'
+              "         const char *btm_e = (MainScreen.offset > 0) ? \"MainA\" : \"SubB\";\n"
+              '         fprintf(g_ntfp, "%3u | %4u | %6u | %3u | %-5s | %-7s | %-7s | %6u | %5u | %5u | %6u | %6u | %6u | %6u | %6u | %s\\n",\n'
+              "                 g_n_sec, wm, emu_m, g_n_fps, rbuf, jbuf, btm_e,\n"
+              "                 cpu_u / 1000U, g_n_gpu2d_u / 1000U, g_n_gpu3d_u / 1000U,\n"
+              "                 g_n_spu_u / 1000U, g_n_blt_u / 1000U, g_n_vcb_u / 1000U,\n"
+              "                 (g_n_in_aud_f * 1000U) / 44100U, g_n_blk_u / 1000U, tbuf);\n"
+              "         fflush(g_ntfp);\n"
+              "      }\n"
+              "      g_n_win_u = u;\n"
+              "      g_n_emu_u = g_n_exec_u = 0;\n"
+              "      g_n_fps = g_n_vreal = g_n_vskp = 0;\n"
+              "      g_n_gpu2d_u = g_n_gpu3d_u = g_n_spu_u = g_n_blt_u = g_n_vcb_u = g_n_blk_u = g_n_in_aud_f = 0;\n"
+              "   }\n"
+              "}\n"
+          )
+
+          m_rgsi = re.search(r"\bvoid\s+retro_get_system_info\b", lr)
+          assert m_rgsi is not None, "Could not find retro_get_system_info in libretro.cpp"
+          lr = lr[:m_rgsi.start()] + leap_runtime_cpp + "\n" + lr[m_rgsi.start():]
+
+          # Hook retro_set_video_refresh & retro_set_audio_sample_batch
+          lr, n_v = re.subn(
+              r"(void\s+retro_set_video_refresh\s*\(\s*retro_video_refresh_t\s+(\w+)\s*\)\s*\{)[^}]*(\})",
+              r"\1 g_leap_orig_vid = \2; video_cb = leap_nds_vid_cb; \3",
+              lr, count=1
+          )
+          lr, n_a = re.subn(
+              r"(void\s+retro_set_audio_sample_batch\s*\(\s*retro_audio_sample_batch_t\s+(\w+)\s*\)\s*\{)[^}]*(\})",
+              r"\1 g_leap_orig_aud = \2; audio_batch_cb = leap_nds_aud_cb; \3",
+              lr, count=1
+          )
+          assert n_v == 1 and n_a == 1, f"Failed to hook video/audio callbacks (n_v={n_v}, n_a={n_a})"
+
+          # Track user's explicit cpu_mode choice in check_variables and enforce fast defaults
+          m_cv = re.search(r"\bstatic\s+void\s+check_variables\s*\([^;{}]*\)\s*\{", lr)
+          assert m_cv is not None, "Could not find check_variables in libretro.cpp"
+          cv_b = lr.index("{", m_cv.start())
+          cv_e = find_matching_brace(lr, cv_b)
+          cv_body = lr[cv_b:cv_e]
+          cv_body = cv_body.replace(
+              "CommonSettings.use_jit = false;",
+              "CommonSettings.use_jit = false; g_leap_allow_jit = false;"
+          ).replace(
+              "CommonSettings.use_jit = true;",
+              "CommonSettings.use_jit = true; g_leap_allow_jit = true;"
+          )
+          cv_tail = (
+              "\n   mouse_enable = false;\n"
+              "   pointer_device_l = 0;\n"
+              "   pointer_device_r = 0;\n"
+              + fast_cfg_block
+          )
+          lr = lr[:cv_b] + cv_body + cv_tail + lr[cv_e:]
+
+          # Force 320x240 4:3 geometry in retro_get_system_av_info
+          m_av = re.search(r"\bvoid\s+retro_get_system_av_info\s*\(\s*struct\s+retro_system_av_info\s*\*\s*(\w+)\s*\)\s*\{", lr)
+          assert m_av is not None, "Could not find retro_get_system_av_info in libretro.cpp"
+          av_var = m_av.group(1)
+          av_e = find_matching_brace(lr, lr.index("{", m_av.start()))
+          av_inj = (
+              f"\n   {av_var}->geometry.base_width   = 320;\n"
+              f"   {av_var}->geometry.base_height  = 240;\n"
+              f"   {av_var}->geometry.max_width    = 320;\n"
+              f"   {av_var}->geometry.max_height   = 240;\n"
+              f"   {av_var}->geometry.aspect_ratio = 4.0f / 3.0f;\n"
+              f"   {av_var}->timing.sample_rate    = 44100.0;\n"
+          )
+          lr = lr[:av_e] + av_inj + lr[av_e:]
+
+          # Log game load & enforce JIT before NDS_Reset() in retro_load_game
+          m_rlg = re.search(r"\bbool\s+retro_load_game\s*\(\s*const\s+struct\s+retro_game_info\s*\*\s*(\w+)\s*\)\s*\{", lr)
+          assert m_rlg is not None, "Could not find retro_load_game in libretro.cpp"
+          gi_var = m_rlg.group(1)
+          rlg_b = lr.index("{", m_rlg.start())
+          rlg_e = find_matching_brace(lr, rlg_b)
+          rlg_seg = lr[rlg_b:rlg_e]
+          assert "NDS_Reset();" in rlg_seg, "Could not find NDS_Reset() inside retro_load_game"
+          rlg_seg = rlg_seg.replace("NDS_Reset();", fast_cfg_block + "   NDS_Reset();", 1)
+          load_log_inj = (
+              f"\n   s_rs_pos = 0; s_rs_prev_l = 0; s_rs_prev_r = 0;\n"
+              f"   leap_nds_open_log();\n"
+              f"   if ({gi_var} && {gi_var}->path && g_ntfp) {{\n"
+              f"      fprintf(g_ntfp, \"[LOAD] path='%s'\\n\", {gi_var}->path);\n"
+              f"      fflush(g_ntfp);\n"
+              f"   }}\n"
+          )
+          lr = lr[:rlg_b + 1] + load_log_inj + rlg_seg[1:] + lr[rlg_e:]
+
+          # Hook retro_run with direct 1:1 pointer touch, NDS_exec timing, and 1 Hz telemetry
+          m_run = re.search(r"\bvoid\s+retro_run\s*\(\s*(?:void)?\s*\)\s*\{", lr)
+          assert m_run is not None, "Could not find retro_run in libretro.cpp"
+          run_b = lr.index("{", m_run.start())
+          run_e = find_matching_brace(lr, run_b)
+          run_seg = lr[run_b + 1 : run_e]
+          assert "NDS_exec<false>();" in run_seg, "Could not find NDS_exec<false>() in retro_run"
+          run_seg = run_seg.replace(
+              "NDS_exec<false>();",
+              "leap_nds_update_touch();\n   { uint64_t _tx0 = leap_nds_us(); NDS_exec<false>(); g_n_exec_u += (leap_nds_us() - _tx0); }",
+              1
+          )
+          lr = lr[:run_b + 1] + "\n   leap_nds_pre();\n" + run_seg + "\n   leap_nds_post();\n" + lr[run_e:]
+
+          with open(lr_p, "w") as f:
+              f.write(lr)
+          log_msg("SUCCESS 4: Patched src/libretro/libretro.cpp (320x240 SWAR Bottom-Only + 1:1 Pointer Touch + 69530 Audio Resampler + Telemetry)!")
+
+          with open("../../build_desmume_v1_report.txt", "a") as rf:
+              rf.write("=== DESMUME-2015 V1 PATCH SUMMARY ===\n")
+              for line in report_lines:
+                  rf.write(line + "\n")
+          EOF
+
+      - name: Compile Inside Ubuntu 18.04 Container (GLIBC <= 2.17 + Cortex-A9 ARMv7 JIT + Stripped .so)
+        run: |
+          docker run --rm -v "$PWD:/work" -w /work/desmume_src/desmume ubuntu:18.04 bash -c '
+            set -e -o pipefail
+            apt-get update
+            apt-get install -y git gcc-arm-linux-gnueabi g++-arm-linux-gnueabi binutils-arm-linux-gnueabi make
+            git config --global --add safe.directory /work/desmume_src
+            make -f Makefile.libretro \
+              platform="armv7-cortexa9-softfloat-unix" \
+              DESMUME_JIT_ARM=1 \
+              DESMUME_JIT=0 \
+              CC="arm-linux-gnueabi-gcc" \
+              CXX="arm-linux-gnueabi-g++" \
+              -j$(nproc) 2>&1 | tee ../../build_desmume_v1.log
+
+            echo "=== ARMV7 DYNAREC OBJECTS AUDIT ===" >> ../../build_desmume_v1_report.txt
+            ls -lh src/utils/arm_arm/arm_jit.o src/utils/arm_arm/arm_gen.o >> ../../build_desmume_v1_report.txt
+
+            echo "=== DYNAMIC EXPORTED SYMBOLS AUDIT (link.T: retro_* ONLY) ===" >> ../../build_desmume_v1_report.txt
+            arm-linux-gnueabi-nm -D desmume2015_libretro.so | grep " T " >> ../../build_desmume_v1_report.txt
+            arm-linux-gnueabi-nm -D desmume2015_libretro.so | grep -q " T retro_run"
+            arm-linux-gnueabi-nm -D desmume2015_libretro.so | grep -q " T retro_load_game"
+
+            echo "=== GLIBC VERSIONS AUDIT (MUST BE <= GLIBC_2.17) ===" >> ../../build_desmume_v1_report.txt
+            arm-linux-gnueabi-objdump -T desmume2015_libretro.so | grep -o "GLIBC_[0-9.]*" | sort -uV >> ../../build_desmume_v1_report.txt
+            if arm-linux-gnueabi-objdump -T desmume2015_libretro.so | grep -Eq "GLIBC_2\.(1[89]|[2-9][0-9])"; then
+              echo "ERROR: Found GLIBC > 2.17 symbol!" >&2
+              arm-linux-gnueabi-objdump -T desmume2015_libretro.so | grep -E "GLIBC_2\.(1[89]|[2-9][0-9])" >&2
+              exit 1
+            fi
+
+            echo "=== BINARY SIZE (UNSTRIPPED -> STRIPPED) ===" >> ../../build_desmume_v1_report.txt
+            ls -lh desmume2015_libretro.so >> ../../build_desmume_v1_report.txt
+            arm-linux-gnueabi-strip -s desmume2015_libretro.so
+            ls -lh desmume2015_libretro.so >> ../../build_desmume_v1_report.txt
+            cp desmume2015_libretro.so ../../desmume2015_libretro.so
+          '
+          ls -lh desmume2015_libretro.so build_desmume_v1.log build_desmume_v1_report.txt
+
+      - name: Upload DeSmuME V1 Core + Build Log + Audit Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: desmume2015_libretro_v1
+          path: |
+            desmume2015_libretro.so
+            build_desmume_v1.log
+            build_desmume_v1_report.txt
