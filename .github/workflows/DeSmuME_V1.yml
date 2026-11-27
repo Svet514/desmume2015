@@ -75,7 +75,7 @@ jobs:
                       lr_patched += 1
           assert lr_patched >= 1, "Could not find libretro.h under desmume/src"
 
-          # 1B. Enable MAPPED_JIT_FUNCS in src/arm_jit.h (replaces 256MB flat compiled_funcs[] array on 128MB LeapsterGS!)
+          # 1B. Enable MAPPED_JIT_FUNCS in src/arm_jit.h (replaces 256MB flat compiled_funcs[] array on 128MB LeapsterGS)
           aj_h_p = "src/arm_jit.h"
           aj_cpp_p = "src/utils/arm_arm/arm_jit.cpp"
           if os.path.exists(aj_h_p) and os.path.exists(aj_cpp_p):
@@ -139,35 +139,82 @@ jobs:
                   write_src(wifi_p, wf)
                   log_msg("SUCCESS 2: Short-circuited WIFI_usTrigger() polling in src/wifi.cpp!")
 
-          # 3A. Skip Top-Screen 2D scanline rendering (screen->offset == 0) & time Bottom-Screen 2D in src/GPU.cpp
-          gpu_h = read_src("src/GPU.h")
-          gpu_p = "src/GPU.cpp"
-          gpu_cpp = read_src(gpu_p)
+          # 3. Inspect src/NDSSystem.h & src/SPU.h for exact JIT, settings, and touch API signatures
+          nds_h = read_src("src/NDSSystem.h")
+          spu_h = read_src("src/SPU.h")
+          assert "use_jit" in nds_h and "jit_max_block_size" in nds_h, "Missing JIT fields in src/NDSSystem.h"
+          assert "showGpu" in nds_h, "Missing CommonSettings.showGpu in src/NDSSystem.h"
 
-          m_grl = re.search(
-              r"\bvoid\s+GPU_RenderLine\s*\(\s*NDS_Screen\s*\*\s*(\w+)\s*,\s*\w+\s+(\w+)\s*,\s*bool\s+(\w+)[^)]*\)\s*\{",
-              gpu_cpp
-          )
-          assert m_grl is not None, "Could not find GPU_RenderLine in src/GPU.cpp"
-          scr_var, line_var, skip_var = m_grl.group(1), m_grl.group(2), m_grl.group(3)
-          grl_b = gpu_cpp.index("{", m_grl.start())
+          m_stp = re.search(r"\bvoid\s+NDS_setTouchPos\s*\(([^)]*)\)", nds_h)
+          assert m_stp is not None, "Could not find NDS_setTouchPos in src/NDSSystem.h"
+          stp_arity = m_stp.group(1).count(",") + 1
+          touch_call_cpp = "NDS_setTouchPos((u16)tx, (u16)ty, 1);" if stp_arity >= 3 else "NDS_setTouchPos((u16)tx, (u16)ty);"
+          has_proc_inp = ("NDS_beginProcessingInput" in nds_h and "NDS_endProcessingInput" in nds_h)
+          proc_inp_cpp = "NDS_beginProcessingInput(); NDS_endProcessingInput();" if has_proc_inp else ""
 
-          gpu_hdr = (
+          fast_cfg_lines = [
+              "#ifdef HAVE_JIT",
+              "   CommonSettings.use_jit = g_leap_allow_jit;",
+              "   if (CommonSettings.jit_max_block_size < 32 || CommonSettings.jit_max_block_size > 64)",
+              "      CommonSettings.jit_max_block_size = 32;",
+              "#endif",
+          ]
+          for field_name, val_expr in [
+              ("GFX3D_EdgeMark", "false"),
+              ("GFX3D_Fog", "false"),
+              ("GFX3D_HighResolutionInterpolateColor", "false"),
+              ("spu_advanced", "false"),
+              ("cheatsDisable", "true"),
+              ("StylusJitter", "false"),
+          ]:
+              if field_name in nds_h:
+                  fast_cfg_lines.append(f"   CommonSettings.{field_name} = {val_expr};")
+          if "spuInterpolationMode" in nds_h and "SPUInterpolation_Linear" in spu_h:
+              fast_cfg_lines.append("   CommonSettings.spuInterpolationMode = SPUInterpolation_Linear;")
+          fast_cfg_block = "\n".join(fast_cfg_lines) + "\n"
+
+          # 3A. Patch src/NDSSystem.cpp:
+          #     - Dynamically disable unseen Top-Screen GPU engine via CommonSettings.showGpu in execHardware_hblank()
+          #     - Time 2D GPU scanline rendering (RenderLine)
+          #     - Enforce ARMv7 JIT + fast settings at the top of NDS_Reset()
+          nds_cpp_p = "src/NDSSystem.cpp"
+          nds_cpp = read_src(nds_cpp_p)
+
+          nds_hdr = (
               "#include <stdint.h>\n"
-              'extern "C" { uint64_t leap_nds_us(void); void leap_nds_add_gpu2d(uint32_t dt_us); }\n'
-              "struct LeapNdsGpu2dScope {\n"
-              "\tuint64_t _t0;\n"
-              "\tLeapNdsGpu2dScope() : _t0(leap_nds_us()) {}\n"
-              "\t~LeapNdsGpu2dScope() { leap_nds_add_gpu2d((uint32_t)(leap_nds_us() - _t0)); }\n"
-              "};\n"
+              'extern "C" {\n'
+              "extern bool g_leap_allow_jit;\n"
+              "uint64_t leap_nds_us(void);\n"
+              "void leap_nds_add_gpu2d(uint32_t dt_us);\n"
+              "}\n"
           )
-          grl_inj = (
-              f"\n\tif ({scr_var}->offset == 0) {skip_var} = true;\n"
-              f"\tLeapNdsGpu2dScope _lg2d;\n"
+
+          m_hb = re.search(r"\bvoid\s+execHardware_hblank\s*\([^;{}]*\)\s*\{", nds_cpp)
+          assert m_hb is not None, "Could not find execHardware_hblank in src/NDSSystem.cpp"
+          hb_b = nds_cpp.index("{", m_hb.start())
+          hb_e = find_matching_brace(nds_cpp, hb_b)
+          hb_body = nds_cpp[hb_b + 1 : hb_e]
+
+          hb_body, n_rl = re.subn(
+              r"((?:\bGPU\s*->\s*|\bGPU_)\w*RenderLine\w*\s*\([^;]*\)\s*;)",
+              r"{ uint64_t _tg0 = leap_nds_us(); \1 leap_nds_add_gpu2d((uint32_t)(leap_nds_us() - _tg0)); }",
+              hb_body
           )
-          gpu_cpp = gpu_hdr + gpu_cpp[:grl_b + 1] + grl_inj + gpu_cpp[grl_b + 1:]
-          write_src(gpu_p, gpu_cpp)
-          log_msg("SUCCESS 3A: Patched GPU_RenderLine in src/GPU.cpp (Top-Screen offset==0 skip + 2D telemetry)!")
+          hb_top_inj = (
+              "\n\tif (nds.VCount < 192) {\n"
+              "\t\tconst bool _cap_on = (MMU.ARM9_REG[0x67] & 0x80) != 0;\n"
+              "\t\tCommonSettings.showGpu.main = (_cap_on || nds.power1.dispswap == 0);\n"
+              "\t\tCommonSettings.showGpu.sub  = (_cap_on || nds.power1.dispswap != 0);\n"
+              "\t}\n"
+          )
+          nds_cpp = nds_cpp[:hb_b + 1] + hb_top_inj + hb_body + nds_cpp[hb_e:]
+
+          m_nrst = re.search(r"\bvoid\s+NDS_Reset\s*\(\s*(?:void)?\s*\)\s*\{", nds_cpp)
+          assert m_nrst is not None, "Could not find NDS_Reset in src/NDSSystem.cpp"
+          nrst_b = nds_cpp.index("{", m_nrst.start())
+          nds_cpp = nds_hdr + nds_cpp[:nrst_b + 1] + "\n" + fast_cfg_block + nds_cpp[nrst_b + 1:]
+          write_src(nds_cpp_p, nds_cpp)
+          log_msg(f"SUCCESS 3A: Patched execHardware_hblank (Top-Screen showGpu skip + {n_rl} RenderLine timer) & NDS_Reset in src/NDSSystem.cpp!")
 
           # 3B. Skip 3D rasterization when Engine A is routed to Top Screen (nds.power1.dispswap != 0) & time 3D in src/gfx3d.cpp
           g3d_p = "src/gfx3d.cpp"
@@ -212,49 +259,12 @@ jobs:
           write_src(spu_p, spu_cpp)
           log_msg("SUCCESS 3C: Hooked SPU_Emulate_user() in src/SPU.cpp!")
 
-          # 4. Inspect src/NDSSystem.h for exact JIT, settings, and touch API signatures
-          nds_h = read_src("src/NDSSystem.h")
-          spu_h = read_src("src/SPU.h")
-          assert "use_jit" in nds_h and "jit_max_block_size" in nds_h, "Missing JIT fields in src/NDSSystem.h"
-
-          m_stp = re.search(r"\bvoid\s+NDS_setTouchPos\s*\(([^)]*)\)", nds_h)
-          assert m_stp is not None, "Could not find NDS_setTouchPos in src/NDSSystem.h"
-          stp_arity = m_stp.group(1).count(",") + 1
-          touch_call_cpp = "NDS_setTouchPos((u16)tx, (u16)ty, 1);" if stp_arity >= 3 else "NDS_setTouchPos((u16)tx, (u16)ty);"
-          has_proc_inp = ("NDS_beginProcessingInput" in nds_h and "NDS_endProcessingInput" in nds_h)
-          proc_inp_cpp = "NDS_beginProcessingInput(); NDS_endProcessingInput();" if has_proc_inp else ""
-
-          fast_cfg_lines = [
-              "#ifdef HAVE_JIT",
-              "   CommonSettings.use_jit = g_leap_allow_jit;",
-              "   if (CommonSettings.jit_max_block_size < 32 || CommonSettings.jit_max_block_size > 64)",
-              "      CommonSettings.jit_max_block_size = 32;",
-              "#endif",
-          ]
-          for field_name, val_expr in [
-              ("GFX3D_EdgeMark", "false"),
-              ("GFX3D_Fog", "false"),
-              ("GFX3D_HighResolutionInterpolateColor", "false"),
-              ("spu_advanced", "false"),
-              ("cheatsDisable", "true"),
-              ("StylusJitter", "false"),
-          ]:
-              if field_name in nds_h:
-                  fast_cfg_lines.append(f"   CommonSettings.{field_name} = {val_expr};")
-          if "spuInterpolationMode" in nds_h and "SPUInterpolation_Linear" in spu_h:
-              fast_cfg_lines.append("   CommonSettings.spuInterpolationMode = SPUInterpolation_Linear;")
-          fast_cfg_block = "\n".join(fast_cfg_lines) + "\n"
-
-          # 5. Patch src/libretro/libretro.cpp
+          # 4. Patch src/libretro/libretro.cpp:
+          #    - Lock current_layout = LAYOUT_BOTTOM_ONLY & capture bottom framebuffer pointer cleanly via SwapScreen()
+          #    - SWAR 256x192 -> 320x240 BGR555 -> RGB565 blitter + ScummVM-style 1:1 RETRO_DEVICE_POINTER touch
+          #    - GLIBC<=2.17 math wrappers + 69530 I2S audio resampler + 1 Hz telemetry
           lr_p = "src/libretro/libretro.cpp"
           lr = read_src(lr_p)
-
-          if "GPU_screen" in gpu_h or "GPU_screen" in lr:
-              btm_src_expr = "(((const uint16_t *)(const void *)GPU_screen) + (256 * 192))"
-          elif "GPU->screen" in lr:
-              btm_src_expr = "(((const uint16_t *)(const void *)GPU->screen) + (256 * 192))"
-          else:
-              raise AssertionError("Could not find GPU_screen or GPU->screen in GPU.h / libretro.cpp")
 
           lr = re.sub(
               r'("desmume_cpu_mode"\s*,\s*"[^"]*;\s*)interpreter\|jit(")',
@@ -267,7 +277,23 @@ jobs:
               "(0 && environ_cb(RETRO_ENVIRONMENT_SET_GEOMETRY,"
           )
 
-          for fn_noop in ["DrawPointer", "DrawPointerHybrid", "SwapScreen", "SwapScreenLarge", "SwapScreenSmall"]:
+          # Capture exact 256x192 BGR555 bottom-screen pointer inside SwapScreen (only screen2 is drawn in LAYOUT_BOTTOM_ONLY)
+          m_swp = re.search(
+              r"\bstatic\s+void\s+SwapScreen\s*\(\s*uint16_t\s*\*\s*(\w+)\s*,\s*const\s+uint16_t\s*\*\s*(\w+)\s*,\s*uint32_t\s+(\w+)\s*\)\s*\{",
+              lr
+          )
+          assert m_swp is not None, "Could not find SwapScreen in src/libretro/libretro.cpp"
+          swp_dst, swp_src, swp_pitch = m_swp.group(1), m_swp.group(2), m_swp.group(3)
+          swp_b = lr.index("{", m_swp.start())
+          lr = (
+              lr[:m_swp.start()]
+              + "static const uint16_t *g_leap_btm_src = NULL;\n"
+              + lr[m_swp.start() : swp_b + 1]
+              + f" (void){swp_dst}; (void){swp_pitch}; g_leap_btm_src = {swp_src}; return; "
+              + lr[swp_b + 1 :]
+          )
+
+          for fn_noop in ["DrawPointer", "DrawPointerHybrid", "SwapScreenLarge", "SwapScreenSmall"]:
               m_fn = re.search(rf"\bstatic\s+void\s+{fn_noop}\s*\([^;{{}}]*\)\s*\{{", lr)
               if m_fn:
                   b_i = lr.index("{", m_fn.start())
@@ -283,6 +309,7 @@ jobs:
               "#define CLOCK_MONOTONIC 1\n"
               "#endif\n\n"
               'extern "C" {\n'
+              "bool g_leap_allow_jit = true;\n"
               "float __wrap_powf(float x, float y) { return (float)pow((double)x, (double)y); }\n"
               "float __wrap_expf(float x) { return (float)exp((double)x); }\n"
               "float __wrap_logf(float x) { return (float)log((double)x); }\n"
@@ -294,7 +321,6 @@ jobs:
               "   return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)(ts.tv_nsec / 1000ULL);\n"
               "}\n"
               "}\n\n"
-              "static bool g_leap_allow_jit = true;\n"
               "static retro_video_refresh_t g_leap_orig_vid = NULL;\n"
               "static retro_audio_sample_batch_t g_leap_orig_aud = NULL;\n"
               "static uint16_t g_leap_fb320[320 * 240] __attribute__((aligned(16)));\n"
@@ -381,8 +407,8 @@ jobs:
               "   }\n"
               "   g_n_vreal++;\n"
               "   uint64_t tb = leap_nds_us();\n"
-              f"   const uint16_t *btm_src = {btm_src_expr};\n"
-              "   leap_blit_256x192_to_320x240_rgb565(g_leap_fb320, btm_src);\n"
+              "   if (g_leap_btm_src != NULL)\n"
+              "      leap_blit_256x192_to_320x240_rgb565(g_leap_fb320, g_leap_btm_src);\n"
               "   uint64_t tv = leap_nds_us();\n"
               "   g_n_blt_u += (uint32_t)(tv - tb);\n"
               "   g_leap_orig_vid(g_leap_fb320, 320, 240, 640);\n"
@@ -448,6 +474,7 @@ jobs:
               "   }\n"
               "}\n\n"
               "static void leap_nds_pre(void) {\n"
+              "   current_layout = LAYOUT_BOTTOM_ONLY;\n"
               "   g_n_pre_u = leap_nds_us();\n"
               "   if (!g_n_win_u) {\n"
               "      leap_nds_open_log();\n"
@@ -487,23 +514,23 @@ jobs:
               "}\n"
           )
 
-          m_rgsi = re.search(r"\bvoid\s+retro_get_system_info\b", lr)
+          m_rgsi = re.search(r"\bvoid\s+(?:RETRO_CALLCONV\s+)?retro_get_system_info\b", lr)
           assert m_rgsi is not None, "Could not find retro_get_system_info in libretro.cpp"
           lr = lr[:m_rgsi.start()] + leap_runtime_cpp + "\n" + lr[m_rgsi.start():]
 
           lr, n_v = re.subn(
-              r"(void\s+retro_set_video_refresh\s*\(\s*retro_video_refresh_t\s+(\w+)\s*\)\s*\{)[^}]*(\})",
+              r"(void\s+(?:RETRO_CALLCONV\s+)?retro_set_video_refresh\s*\(\s*retro_video_refresh_t\s+(\w+)\s*\)\s*\{)[^}]*(\})",
               r"\1 g_leap_orig_vid = \2; video_cb = leap_nds_vid_cb; \3",
               lr, count=1
           )
           lr, n_a = re.subn(
-              r"(void\s+retro_set_audio_sample_batch\s*\(\s*retro_audio_sample_batch_t\s+(\w+)\s*\)\s*\{)[^}]*(\})",
+              r"(void\s+(?:RETRO_CALLCONV\s+)?retro_set_audio_sample_batch\s*\(\s*retro_audio_sample_batch_t\s+(\w+)\s*\)\s*\{)[^}]*(\})",
               r"\1 g_leap_orig_aud = \2; audio_batch_cb = leap_nds_aud_cb; \3",
               lr, count=1
           )
           assert n_v == 1 and n_a == 1, f"Failed to hook video/audio callbacks (n_v={n_v}, n_a={n_a})"
 
-          m_cv = re.search(r"\bstatic\s+void\s+check_variables\s*\([^;{}]*\)\s*\{", lr)
+          m_cv = re.search(r"\b(?:static\s+)?void\s+check_variables\s*\([^;{}]*\)\s*\{", lr)
           assert m_cv is not None, "Could not find check_variables in libretro.cpp"
           cv_b = lr.index("{", m_cv.start())
           cv_e = find_matching_brace(lr, cv_b)
@@ -516,14 +543,18 @@ jobs:
               "CommonSettings.use_jit = true; g_leap_allow_jit = true;"
           )
           cv_tail = (
-              "\n   mouse_enable = false;\n"
+              "\n   current_layout = LAYOUT_BOTTOM_ONLY;\n"
+              "   mouse_enable = false;\n"
               "   pointer_device_l = 0;\n"
               "   pointer_device_r = 0;\n"
               + fast_cfg_block
           )
           lr = lr[:cv_b] + cv_body + cv_tail + lr[cv_e:]
 
-          m_av = re.search(r"\bvoid\s+retro_get_system_av_info\s*\(\s*struct\s+retro_system_av_info\s*\*\s*(\w+)\s*\)\s*\{", lr)
+          m_av = re.search(
+              r"\bvoid\s+(?:RETRO_CALLCONV\s+)?retro_get_system_av_info\s*\(\s*(?:struct\s+)?retro_system_av_info\s*\*\s*(\w+)\s*\)\s*\{",
+              lr
+          )
           assert m_av is not None, "Could not find retro_get_system_av_info in libretro.cpp"
           av_var = m_av.group(1)
           av_e = find_matching_brace(lr, lr.index("{", m_av.start()))
@@ -537,25 +568,28 @@ jobs:
           )
           lr = lr[:av_e] + av_inj + lr[av_e:]
 
-          m_rlg = re.search(r"\bbool\s+retro_load_game\s*\(\s*const\s+struct\s+retro_game_info\s*\*\s*(\w+)\s*\)\s*\{", lr)
+          m_rlg = re.search(
+              r"\bbool\s+(?:RETRO_CALLCONV\s+)?retro_load_game\s*\(\s*const\s+(?:struct\s+)?retro_game_info\s*\*\s*(\w+)\s*\)\s*\{",
+              lr
+          )
           assert m_rlg is not None, "Could not find retro_load_game in libretro.cpp"
           gi_var = m_rlg.group(1)
           rlg_b = lr.index("{", m_rlg.start())
-          rlg_e = find_matching_brace(lr, rlg_b)
-          rlg_seg = lr[rlg_b:rlg_e]
-          rlg_seg, n_rst = re.subn(r"\bNDS_Reset\s*\(\s*\)\s*;", fast_cfg_block + "   NDS_Reset();", rlg_seg, count=1)
-          assert n_rst == 1, "Could not find NDS_Reset() inside retro_load_game"
           load_log_inj = (
-              f"\n   s_rs_pos = 0; s_rs_prev_l = 0; s_rs_prev_r = 0;\n"
+              f"\n   current_layout = LAYOUT_BOTTOM_ONLY;\n"
+              f"   g_leap_btm_src = NULL;\n"
+              f"   memset(g_leap_fb320, 0, sizeof(g_leap_fb320));\n"
+              f"   s_rs_pos = 0; s_rs_prev_l = 0; s_rs_prev_r = 0;\n"
+              + fast_cfg_block +
               f"   leap_nds_open_log();\n"
               f"   if ({gi_var} && {gi_var}->path && g_ntfp) {{\n"
               f"      fprintf(g_ntfp, \"[LOAD] path='%s'\\n\", {gi_var}->path);\n"
               f"      fflush(g_ntfp);\n"
               f"   }}\n"
           )
-          lr = lr[:rlg_b + 1] + load_log_inj + rlg_seg[1:] + lr[rlg_e:]
+          lr = lr[:rlg_b + 1] + load_log_inj + lr[rlg_b + 1:]
 
-          m_run = re.search(r"\bvoid\s+retro_run\s*\(\s*(?:void)?\s*\)\s*\{", lr)
+          m_run = re.search(r"\bvoid\s+(?:RETRO_CALLCONV\s+)?retro_run\s*\(\s*(?:void)?\s*\)\s*\{", lr)
           assert m_run is not None, "Could not find retro_run in libretro.cpp"
           run_b = lr.index("{", m_run.start())
           run_e = find_matching_brace(lr, run_b)
@@ -570,7 +604,7 @@ jobs:
           lr = lr[:run_b + 1] + "\n   leap_nds_pre();\n" + run_seg + "\n   leap_nds_post();\n" + lr[run_e:]
 
           write_src(lr_p, lr)
-          log_msg(f"SUCCESS 4: Patched src/libretro/libretro.cpp (touch_arity={stp_arity}, proc_inp={has_proc_inp}, 320x240 SWAR + 69530 Audio)!")
+          log_msg(f"SUCCESS 4: Patched src/libretro/libretro.cpp (SwapScreen btm capture, touch_arity={stp_arity}, proc_inp={has_proc_inp}, 320x240 SWAR + 69530 Audio)!")
 
           with open("../../build_desmume_v1_report.txt", "a", encoding="utf-8") as rf:
               rf.write("=== DESMUME-2015 V1 PATCH SUMMARY ===\n")
