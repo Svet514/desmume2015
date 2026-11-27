@@ -1,4 +1,4 @@
-name: Build DeSmuME-2015 V1 (ARMv7 JIT + Bottom-Only 320x240 SWAR + 1:1 Pointer Touch + 60Hz Audio)
+name: Build DeSmuME-2015 V2 (68MB RAM Diet + JIT_MAPPED OOB Fix + ARMv7 JIT + 320x240 SWAR + Crash Diagnostics)
 
 on:
   workflow_dispatch:
@@ -16,13 +16,13 @@ jobs:
     steps:
       - name: Clone Current libretro/desmume2015 Master
         run: |
-          rm -rf desmume_src build_desmume_v1_report.txt build_desmume_v1.log
+          rm -rf desmume_src desmume2015_libretro.so desmume2015_libretro.info build_desmume_v2_report.txt build_desmume_v2.log
           git clone --depth 1 https://github.com/libretro/desmume2015.git desmume_src
           cd desmume_src
-          echo "=== UPSTREAM DESMUME2015 BASE COMMIT ===" > ../build_desmume_v1_report.txt
-          git log -1 --format="%H (%ci) %s" >> ../build_desmume_v1_report.txt
+          echo "=== UPSTREAM DESMUME2015 BASE COMMIT ===" > ../build_desmume_v2_report.txt
+          git log -1 --format="%H (%ci) %s" >> ../build_desmume_v2_report.txt
 
-      - name: Apply DeSmuME V1 Patches (Latin-1 Safe + ARMv7 MAPPED_JIT + Top-Screen Skip + 320x240 SWAR + 1:1 Touch)
+      - name: Apply DeSmuME V2 Patches (JIT_MAPPED OOB Fix + RAM Diet + ARMv7 JIT + Boot/Crash Logger)
         run: |
           cd desmume_src/desmume
           python3 - << 'EOF'
@@ -58,6 +58,24 @@ jobs:
           def find_matching_brace(text, open_idx):
               return find_matching_delim(text, open_idx, "{", "}")
 
+          def replace_memset_size(text, target_regex, new_size_expr):
+              pos = 0
+              cnt = 0
+              pat = re.compile(rf"\bmemset\s*\(\s*({target_regex})\s*,\s*0\s*,")
+              while True:
+                  m = pat.search(text[pos:])
+                  if not m:
+                      break
+                  call_start = pos + m.start()
+                  open_p = text.index("(", call_start)
+                  close_p = find_matching_delim(text, open_p, "(", ")")
+                  arg1 = m.group(1).strip()
+                  repl = f"memset({arg1}, 0, {new_size_expr})"
+                  text = text[:call_start] + repl + text[close_p + 1 :]
+                  pos = call_start + len(repl)
+                  cnt += 1
+              return text, cnt
+
           # 1A. Export ONLY libretro API entry points under -fvisibility=hidden
           lr_patched = 0
           for root, _, files in os.walk("src"):
@@ -78,24 +96,137 @@ jobs:
                       lr_patched += 1
           assert lr_patched >= 1, "Could not find libretro.h under desmume/src"
 
-          # 1B. Enable MAPPED_JIT_FUNCS in src/arm_jit.h (replaces 256MB flat compiled_funcs[] array on 128MB LeapsterGS)
+          # 1B. Fix JIT_MAPPED(0xFFFF0000) 1MB OOB SIGSEGV + Shrink JIT.MAIN_MEM (32MB -> 8MB) + Cap RWX Code Cache (4MB)
           aj_h_p = "src/arm_jit.h"
           aj_cpp_p = "src/utils/arm_arm/arm_jit.cpp"
-          if os.path.exists(aj_h_p) and os.path.exists(aj_cpp_p):
-              aj_h = read_src(aj_h_p)
-              aj_cpp = read_src(aj_cpp_p)
-              if "MAPPED_JIT_FUNCS" in aj_h and "MAPPED_JIT_FUNCS" in aj_cpp:
-                  aj_h_new, n_mjf = re.subn(
-                      r"(#if\s+defined\(HOST_WINDOWS\)[^\n]*)",
-                      r"\1 || 1",
-                      aj_h,
-                      count=1
-                  )
-                  if n_mjf == 1:
-                      write_src(aj_h_p, aj_h_new)
-                      log_msg("SUCCESS 1A: Enabled MAPPED_JIT_FUNCS in src/arm_jit.h (prevents 256MB BSS OOM on 128MB RAM)!")
+          ag_cpp_p = "src/utils/arm_arm/arm_gen.cpp"
+          assert os.path.exists(aj_h_p) and os.path.exists(aj_cpp_p), "Missing arm_jit.h or arm_arm/arm_jit.cpp"
 
-          # 1C. Patch Makefile.libretro: Cortex-A9 VFPv3-D16 softfp + --gc-sections + GLIBC<=2.17 float-math wraps
+          aj_h = read_src(aj_h_p)
+          aj_cpp = read_src(aj_cpp_p)
+
+          if os.path.exists(ag_cpp_p):
+              ag_cpp = read_src(ag_cpp_p)
+              report_lines.append("--- arm_gen.cpp memory/cache lines (pre-patch) ---")
+              for idx_l, line_s in enumerate(ag_cpp.splitlines(), 1):
+                  if any(k in line_s for k in ["mmap", "mprotect", "1024", "0x", "code", "cache", "RPi", "VITA"]) and idx_l <= 180:
+                      report_lines.append(f"  arm_gen.cpp:{idx_l}: {line_s.strip()}")
+
+          report_lines.append("--- arm_jit.cpp memory/JIT_MEM lines (pre-patch) ---")
+          for idx_l, line_s in enumerate(aj_cpp.splitlines(), 1):
+              if any(k in line_s for k in ["MAPPED_JIT_FUNCS", "MAIN_MEM", "JIT_MEM", "arm_jit_reset", "mmap", "mprotect"]) and idx_l <= 260:
+                  report_lines.append(f"  arm_jit.cpp:{idx_l}: {line_s.strip()}")
+
+          # Enable MAPPED_JIT_FUNCS in src/arm_jit.h
+          assert "MAPPED_JIT_FUNCS" in aj_h and "MAPPED_JIT_FUNCS" in aj_cpp, "MAPPED_JIT_FUNCS missing in arm_jit"
+          aj_h, n_mjf = re.subn(r"(#if\s+defined\(HOST_WINDOWS\)[^\n]*)", r"\1 || 1", aj_h, count=1)
+          assert n_mjf == 1, "Could not enable MAPPED_JIT_FUNCS in src/arm_jit.h"
+
+          # Fix upstream OOB SIGSEGV in JIT_MAPPED(0xFFFF0000, PROCNUM) & JIT_COMPILED_FUNC_PREMASKED
+          aj_h, n_jm = re.subn(
+              r"^#\s*define\s+JIT_MAPPED\s*\(\s*adr\s*,\s*PROCNUM\s*\).*$",
+              "#define JIT_MAPPED(adr, PROCNUM) ((((u32)(adr) < 0x10000000u) || (((u32)(adr) & 0xFFFF8000u) == 0xFFFF0000u)) ? JIT.JIT_MEM[PROCNUM][((u32)(adr)&0x0FFFC000u)>>14] : (uintptr_t*)0)",
+              aj_h,
+              count=1,
+              flags=re.M
+          )
+          aj_h, n_jp = re.subn(
+              r"^#\s*define\s+JIT_COMPILED_FUNC_PREMASKED\s*\(\s*adr\s*,\s*PROCNUM\s*,\s*ofs\s*\).*$",
+              "#define JIT_COMPILED_FUNC_PREMASKED(adr, PROCNUM, ofs) JIT.JIT_MEM[PROCNUM][((u32)(adr)&0x0FFFC000u)>>14][(((u32)(adr)&0x00003FFEu)>>1)+(ofs)]",
+              aj_h,
+              count=1,
+              flags=re.M
+          )
+          assert n_jm == 1, "Could not patch JIT_MAPPED in src/arm_jit.h"
+
+          # Shrink JIT_struct::MAIN_MEM from 16MB DSi (32MB array) to 4MB Retail DS (8MB array -> saves 24MB .bss!)
+          aj_h, n_jmm = re.subn(
+              r"\buintptr_t\s+MAIN_MEM\s*\[\s*16\s*\*\s*1024\s*\*\s*1024\s*/\s*2\s*\]",
+              "uintptr_t MAIN_MEM[4*1024*1024/2]",
+              aj_h,
+              count=1
+          )
+          write_src(aj_h_p, aj_h)
+
+          # Parenthesis-balanced memset replacement + RAII mirror remap on every exit path of arm_jit_reset
+          aj_cpp, n_jmem = replace_memset_size(aj_cpp, r"[^,()]*MAIN_MEM[^,()]*", "sizeof(JIT.MAIN_MEM)")
+          jit_mirror_helper = (
+              "\nstatic void leap_fix_jit_mem_mirrors(void) {\n"
+              "#ifdef MAPPED_JIT_FUNCS\n"
+              "   for (int _p = 0; _p < 2; ++_p) {\n"
+              "      for (u32 _b = 0; _b < 0x400u; ++_b)\n"
+              "         JIT_struct::JIT_MEM[_p][0x0800u + _b] = &JIT.MAIN_MEM[(_b & 0xFFu) << 13];\n"
+              "   }\n"
+              "   JIT_struct::JIT_MEM[0][0x3FFCu] = &JIT.ARM9_BIOS[0x0000];\n"
+              "   JIT_struct::JIT_MEM[0][0x3FFDu] = &JIT.ARM9_BIOS[0x2000];\n"
+              "#endif\n"
+              "}\n"
+              "struct LeapJitMirrorScope {\n"
+              "   LeapJitMirrorScope()  { leap_fix_jit_mem_mirrors(); }\n"
+              "   ~LeapJitMirrorScope() { leap_fix_jit_mem_mirrors(); }\n"
+              "};\n"
+          )
+          m_ajr = re.search(r"\bvoid\s+arm_jit_reset\s*\([^;{}]*\)\s*\{", aj_cpp)
+          assert m_ajr is not None, "Could not find arm_jit_reset in src/utils/arm_arm/arm_jit.cpp"
+          ajr_b = aj_cpp.index("{", m_ajr.start())
+          aj_cpp = (
+              aj_cpp[:m_ajr.start()]
+              + jit_mirror_helper
+              + aj_cpp[m_ajr.start() : ajr_b + 1]
+              + "\n   LeapJitMirrorScope _ljms;\n"
+              + aj_cpp[ajr_b + 1 :]
+          )
+
+          # Cap any >=8MB JIT code cache allocation in arm_jit.cpp & arm_gen.cpp to 4MB (saves 12-28MB RAM!)
+          n_cg_cap = 0
+          if os.path.exists(ag_cpp_p):
+              ag_cpp = read_src(ag_cpp_p)
+              ag_cpp, c1 = re.subn(r"\b(?:16|32|64)\s*\*\s*1024\s*\*\s*1024\b", "(4*1024*1024)", ag_cpp)
+              ag_cpp, c2 = re.subn(r"\(\s*1U?\s*<<\s*2[3456]\s*\)", "(4*1024*1024)", ag_cpp)
+              ag_cpp, c3 = re.subn(r"\b0x0*[124]000000U?\b", "0x400000", ag_cpp)
+              n_cg_cap += (c1 + c2 + c3)
+              write_src(ag_cpp_p, ag_cpp)
+          aj_cpp, c4 = re.subn(r"\b(?:32|64)\s*\*\s*1024\s*\*\s*1024\b", "(4*1024*1024)", aj_cpp)
+          aj_cpp, c5 = re.subn(r"\(\s*1U?\s*<<\s*2[456]\s*\)", "(4*1024*1024)", aj_cpp)
+          n_cg_cap += (c4 + c5)
+          write_src(aj_cpp_p, aj_cpp)
+          log_msg(f"SUCCESS 1A: Fixed JIT_MAPPED OOB bug (n_jm={n_jm}, n_jp={n_jp}), shrank JIT.MAIN_MEM 32MB->8MB (n={n_jmm}, memset={n_jmem}), capped JIT codegen={n_cg_cap}!")
+
+          # 1C. RAM Diet in MMU.h/MMU.cpp (16MB -> 8MB BSS, 4MB faulted, ARM9_REG zero-page preserved), gfx3d.h (POLYLIST_SIZE 2560), texcache.cpp (2MB cap)
+          g3d_h_p = "src/gfx3d.h"
+          g3d_h = read_src(g3d_h_p)
+          g3d_h, n_pl = re.subn(r"^#\s*define\s+POLYLIST_SIZE\s+\d+", "#define POLYLIST_SIZE 2560", g3d_h, count=1, flags=re.M)
+          assert n_pl == 1, "Could not patch POLYLIST_SIZE in src/gfx3d.h"
+          write_src(g3d_h_p, g3d_h)
+
+          mmu_h_p = "src/MMU.h"
+          mmu_cpp_p = "src/MMU.cpp"
+          mmu_h = read_src(mmu_h_p)
+          mmu_cpp = read_src(mmu_cpp_p)
+          n_mmu_sh = 0
+          if not re.search(r"MAIN_MEM\s*\+\s*0x0*[89A-Fa-f][0-9A-Fa-f]{5}", mmu_cpp):
+              mmu_h, n_mmu_sh = re.subn(
+                  r"\b(u8|uint8_t)\s+MAIN_MEM\s*\[\s*16\s*\*\s*1024\s*\*\s*1024\s*\]",
+                  r"\1 MAIN_MEM[8*1024*1024]",
+                  mmu_h,
+                  count=1
+              )
+              if n_mmu_sh == 1:
+                  write_src(mmu_h_p, mmu_h)
+                  mmu_cpp, _ = replace_memset_size(mmu_cpp, r"MMU\.MAIN_MEM", "(4*1024*1024)")
+          mmu_cpp, n_a9r = replace_memset_size(mmu_cpp, r"MMU\.ARM9_REG", "0x10000")
+          write_src(mmu_cpp_p, mmu_cpp)
+
+          tc_p = "src/texcache.cpp"
+          n_tc = 0
+          if os.path.exists(tc_p):
+              tc = read_src(tc_p)
+              tc, n_tc = re.subn(r"\b(?:16|32|64)\s*\*\s*1024\s*\*\s*1024\b", "(2*1024*1024)", tc)
+              if n_tc > 0:
+                  write_src(tc_p, tc)
+          log_msg(f"SUCCESS 1B: Applied RAM Diet (POLYLIST_SIZE=2560, MMU_shrink={n_mmu_sh}, ARM9_REG_sparse={n_a9r}, texcache_cap={n_tc})!")
+
+          # 1D. Patch Makefile.libretro: Cortex-A9 VFPv3-D16 softfp + --gc-sections + GLIBC<=2.17 float-math wraps
           mk_p = "Makefile.libretro"
           mk = read_src(mk_p)
 
@@ -113,7 +244,7 @@ jobs:
           mk = mk.replace(old_shared, new_shared, 1)
 
           opt_inj = (
-              "\n# V1 LeapsterGS Cortex-A9 (non-NEON VFPv3-D16 softfp + hidden visibility + GLIBC<=2.17 math safety)\n"
+              "\n# V2 LeapsterGS Cortex-A9 (non-NEON VFPv3-D16 softfp + hidden visibility + GLIBC<=2.17 math safety)\n"
               "LEAP_OPT := -march=armv7-a -mcpu=cortex-a9 -mtune=cortex-a9 -mfpu=vfpv3-d16 -mfloat-abi=softfp -marm \\\n"
               "   -mno-unaligned-access -fvisibility=hidden -O3 -fomit-frame-pointer -fno-math-errno -fno-trapping-math \\\n"
               "   -funsafe-math-optimizations -fno-strict-aliasing -fno-delete-null-pointer-checks -fno-plt \\\n"
@@ -129,7 +260,7 @@ jobs:
           assert m_objout is not None, "Could not find OBJOUT = -o in Makefile.libretro"
           mk = mk[:m_objout.start()] + opt_inj + mk[m_objout.start():]
           write_src(mk_p, mk)
-          log_msg(f"SUCCESS 1B: Patched {lr_patched} libretro.h + Makefile.libretro (Cortex-A9 ARMv7 JIT + GLIBC<=2.17 math wraps + --gc-sections)!")
+          log_msg(f"SUCCESS 1C: Patched {lr_patched} libretro.h + Makefile.libretro!")
 
           # 2. Short-circuit per-microsecond Wi-Fi polling in src/wifi.cpp
           wifi_p = "src/wifi.cpp"
@@ -156,9 +287,12 @@ jobs:
           proc_inp_cpp = "NDS_beginProcessingInput(); NDS_endProcessingInput();" if has_proc_inp else ""
 
           fast_cfg_lines = [
+              "   CommonSettings.ConsoleType = NDS_CONSOLE_TYPE_FAT;",
+              "   CommonSettings.DebugConsole = false;",
+              "   CommonSettings.loadToMemory = false;",
               "#ifdef HAVE_JIT",
               "   CommonSettings.use_jit = g_leap_allow_jit;",
-              "   if (CommonSettings.jit_max_block_size < 32 || CommonSettings.jit_max_block_size > 64)",
+              "   if (CommonSettings.jit_max_block_size < 16 || CommonSettings.jit_max_block_size > 64)",
               "      CommonSettings.jit_max_block_size = 32;",
               "#endif",
           ]
@@ -176,10 +310,7 @@ jobs:
               fast_cfg_lines.append("   CommonSettings.spuInterpolationMode = SPUInterpolation_Linear;")
           fast_cfg_block = "\n".join(fast_cfg_lines) + "\n"
 
-          # 3A. Patch src/NDSSystem.cpp:
-          #     - Dynamically disable unseen Top-Screen GPU engine via CommonSettings.showGpu in execHardware_hblank()
-          #     - Time 2D GPU scanline rendering (RenderLine)
-          #     - Enforce ARMv7 JIT + fast settings at the top of NDS_Reset()
+          # 3A. Patch src/NDSSystem.cpp
           nds_cpp_p = "src/NDSSystem.cpp"
           nds_cpp = read_src(nds_cpp_p)
 
@@ -190,6 +321,7 @@ jobs:
               "extern uint8_t g_leap_cap_hold;\n"
               "uint64_t leap_nds_us(void);\n"
               "void leap_nds_add_gpu2d(uint32_t dt_us);\n"
+              "void leap_boot_mark(int stg, const char *msg);\n"
               "}\n"
           )
 
@@ -217,11 +349,17 @@ jobs:
           m_nrst = re.search(r"\bvoid\s+NDS_Reset\s*\(\s*(?:void)?\s*\)\s*\{", nds_cpp)
           assert m_nrst is not None, "Could not find NDS_Reset in src/NDSSystem.cpp"
           nrst_b = nds_cpp.index("{", m_nrst.start())
-          nds_cpp = nds_hdr + nds_cpp[:nrst_b + 1] + "\n" + fast_cfg_block + nds_cpp[nrst_b + 1:]
+          nds_cpp = (
+              nds_hdr
+              + nds_cpp[:nrst_b + 1]
+              + '\n   leap_boot_mark(31, "NDS_Reset enter");\n'
+              + fast_cfg_block
+              + nds_cpp[nrst_b + 1:]
+          )
           write_src(nds_cpp_p, nds_cpp)
-          log_msg(f"SUCCESS 3A: Patched execHardware_hblank (Top-Screen showGpu skip + {n_rl} RenderLine timer) & NDS_Reset in src/NDSSystem.cpp!")
+          log_msg(f"SUCCESS 3A: Patched execHardware_hblank & NDS_Reset in src/NDSSystem.cpp!")
 
-          # 3B. Skip 3D rasterization when Engine A is routed to Top Screen (nds.power1.dispswap != 0) & time 3D in src/gfx3d.cpp
+          # 3B. Skip 3D rasterization when Engine A is routed to Top Screen & time 3D in src/gfx3d.cpp
           g3d_p = "src/gfx3d.cpp"
           g3d = read_src(g3d_p)
           m_vbe = re.search(r"\bvoid\s+gfx3d_VBlankEnd(?:Signal|Frame)\s*\(\s*bool\s+(\w+)\s*\)\s*\{", g3d)
@@ -245,7 +383,7 @@ jobs:
           )
           g3d = g3d_hdr + g3d[:vbe_b + 1] + vbe_inj + g3d[vbe_b + 1:]
           write_src(g3d_p, g3d)
-          log_msg("SUCCESS 3B: Patched gfx3d_VBlankEndSignal in src/gfx3d.cpp (Top-Screen 3D skip + capture hold + telemetry)!")
+          log_msg("SUCCESS 3B: Patched gfx3d_VBlankEndSignal in src/gfx3d.cpp!")
 
           # 3C. Time SPU audio mixing in src/SPU.cpp
           spu_p = "src/SPU.cpp"
@@ -267,11 +405,8 @@ jobs:
           log_msg("SUCCESS 3C: Hooked SPU_Emulate_user() in src/SPU.cpp!")
 
           # 4. Patch src/libretro/libretro.cpp:
-          #    - Lock current_layout = LAYOUT_BOTTOM_ONLY & capture bottom framebuffer pointer cleanly via SwapScreen()
-          #    - Parenthesis-balanced suppression of RETRO_ENVIRONMENT_SET_GEOMETRY
-          #    - SWAR 256x192 -> 320x240 BGR555 -> RGB565 blitter + ScummVM-style 1:1 RETRO_DEVICE_POINTER touch
-          #    - Brace-safe check_variables tail (NO mid-function unbraced statement edits!)
-          #    - GLIBC<=2.17 math wrappers + 69530 I2S audio resampler + 1 Hz telemetry
+          #    - Boot Breadcrumbs + Fatal Signal Crash Handler (/tmp/nds_boot.log) + Auto-Interpreter Watchdog (/tmp/nds_force_interp)
+          #    - SWAR 256x192 -> 320x240 BGR555 -> RGB565 Bottom-Screen blitter + 1:1 Pointer Touch + 69530 Audio Resampler
           lr_p = "src/libretro/libretro.cpp"
           lr = read_src(lr_p)
 
@@ -286,7 +421,6 @@ jobs:
               lr
           )
 
-          # Parenthesis-balanced wrapper around every environ_cb(RETRO_ENVIRONMENT_SET_GEOMETRY, ...) call
           pos_sg = 0
           n_sg = 0
           while True:
@@ -328,9 +462,17 @@ jobs:
               "#include <string.h>\n"
               "#include <math.h>\n"
               "#include <time.h>\n"
+              "#include <signal.h>\n"
+              "#include <unistd.h>\n"
+              "#include <fcntl.h>\n"
+              "#ifdef __arm__\n"
+              "#include <ucontext.h>\n"
+              "#endif\n"
               "#ifndef CLOCK_MONOTONIC\n"
               "#define CLOCK_MONOTONIC 1\n"
               "#endif\n\n"
+              "static volatile int g_leap_stage = 0;\n"
+              "static bool g_leap_force_interp_latch = false;\n\n"
               'extern "C" {\n'
               "bool g_leap_allow_jit = true;\n"
               "uint8_t g_leap_cap_hold = 0;\n"
@@ -343,8 +485,98 @@ jobs:
               "   struct timespec ts;\n"
               "   clock_gettime(CLOCK_MONOTONIC, &ts);\n"
               "   return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)(ts.tv_nsec / 1000ULL);\n"
+              "}\n\n"
+              "void leap_boot_mark(int stg, const char *msg) {\n"
+              "   g_leap_stage = stg;\n"
+              '   FILE *bf = fopen("/tmp/nds_boot.log", "a");\n'
+              "   if (!bf) return;\n"
+              "   long mf = -1, mc = -1, ca = -1, cl = -1;\n"
+              '   FILE *mi = fopen("/proc/meminfo", "r");\n'
+              "   if (mi) {\n"
+              "      char ln[128];\n"
+              "      while (fgets(ln, sizeof(ln), mi)) {\n"
+              '         if (!strncmp(ln, "MemFree:", 8)) sscanf(ln + 8, "%ld", &mf);\n'
+              '         else if (!strncmp(ln, "Cached:", 7)) sscanf(ln + 7, "%ld", &mc);\n'
+              '         else if (!strncmp(ln, "Committed_AS:", 13)) sscanf(ln + 13, "%ld", &ca);\n'
+              '         else if (!strncmp(ln, "CommitLimit:", 12)) sscanf(ln + 12, "%ld", &cl);\n'
+              "      }\n"
+              "      fclose(mi);\n"
+              "   }\n"
+              '   fprintf(bf, "[STAGE %2d] %-34s | MemFree=%ldk Cached=%ldk Commit=%ld/%ldk | jit=%d\\n",\n'
+              "           stg, msg ? msg : \"\", mf, mc, ca, cl, (int)CommonSettings.use_jit);\n"
+              "   fflush(bf);\n"
+              "   fclose(bf);\n"
               "}\n"
               "}\n\n"
+              "static void leap_hex32(char *dst, uint32_t v) {\n"
+              '   static const char hx[] = "0123456789abcdef";\n'
+              "   dst[0] = '0'; dst[1] = 'x';\n"
+              "   for (int i = 0; i < 8; ++i)\n"
+              "      dst[2 + i] = hx[(v >> ((7 - i) * 4)) & 0xF];\n"
+              "   dst[10] = 0;\n"
+              "}\n\n"
+              "static void leap_crash_handler(int sig, siginfo_t *si, void *uap) {\n"
+              '   int fd = open("/tmp/nds_boot.log", O_WRONLY | O_CREAT | O_APPEND, 0666);\n'
+              "   if (fd >= 0) {\n"
+              "      char buf[256], h_addr[12], h_pc[12], h_lr[12];\n"
+              "      uint32_t pc = 0, lr_reg = 0;\n"
+              "#ifdef __arm__\n"
+              "      if (uap) {\n"
+              "         ucontext_t *uc = (ucontext_t *)uap;\n"
+              "         pc     = (uint32_t)uc->uc_mcontext.arm_pc;\n"
+              "         lr_reg = (uint32_t)uc->uc_mcontext.arm_lr;\n"
+              "      }\n"
+              "#else\n"
+              "      (void)uap;\n"
+              "#endif\n"
+              "      leap_hex32(h_addr, si ? (uint32_t)(uintptr_t)si->si_addr : 0u);\n"
+              "      leap_hex32(h_pc, pc);\n"
+              "      leap_hex32(h_lr, lr_reg);\n"
+              "      int n = snprintf(buf, sizeof(buf),\n"
+              '         "\\n[FATAL SIGNAL] sig=%d stage=%d si_addr=%s pc=%s lr=%s use_jit=%d\\n",\n'
+              "         sig, (int)g_leap_stage, h_addr, h_pc, h_lr, (int)CommonSettings.use_jit);\n"
+              "      if (n > 0) { ssize_t wr = write(fd, buf, (size_t)n); (void)wr; }\n"
+              '      int mfd = open("/proc/self/maps", O_RDONLY);\n'
+              "      if (mfd >= 0) {\n"
+              '         const char *hdr = "=== /proc/self/maps ===\\n";\n'
+              "         ssize_t wr = write(fd, hdr, strlen(hdr)); (void)wr;\n"
+              "         char mbuf[512]; ssize_t nr;\n"
+              "         while ((nr = read(mfd, mbuf, sizeof(mbuf))) > 0) {\n"
+              "            wr = write(fd, mbuf, (size_t)nr); (void)wr;\n"
+              "         }\n"
+              "         close(mfd);\n"
+              "      }\n"
+              "      close(fd);\n"
+              "   }\n"
+              "   if (CommonSettings.use_jit) {\n"
+              '      int ffd = open("/tmp/nds_force_interp", O_WRONLY | O_CREAT | O_TRUNC, 0666);\n'
+              '      if (ffd >= 0) { ssize_t wr = write(ffd, "1\\n", 2); (void)wr; close(ffd); }\n'
+              "   }\n"
+              "   _exit(128 + sig);\n"
+              "}\n\n"
+              "static void leap_install_crash_handlers(void) {\n"
+              "   static bool s_inst = false;\n"
+              "   if (s_inst) return;\n"
+              "   s_inst = true;\n"
+              "   struct sigaction sa;\n"
+              "   memset(&sa, 0, sizeof(sa));\n"
+              "   sa.sa_sigaction = leap_crash_handler;\n"
+              "   sigemptyset(&sa.sa_mask);\n"
+              "   sa.sa_flags = SA_SIGINFO | SA_RESETHAND;\n"
+              "   sigaction(SIGSEGV, &sa, NULL);\n"
+              "   sigaction(SIGBUS,  &sa, NULL);\n"
+              "   sigaction(SIGILL,  &sa, NULL);\n"
+              "   sigaction(SIGABRT, &sa, NULL);\n"
+              "   sigaction(SIGFPE,  &sa, NULL);\n"
+              "}\n\n"
+              "struct LeapBootScope {\n"
+              "   int _stg;\n"
+              "   const char *_exit_msg;\n"
+              "   LeapBootScope(int stg, const char *enter_msg, const char *exit_msg) : _stg(stg), _exit_msg(exit_msg) {\n"
+              "      leap_boot_mark(stg, enter_msg);\n"
+              "   }\n"
+              "   ~LeapBootScope() { leap_boot_mark(_stg + 1, _exit_msg); }\n"
+              "};\n\n"
               "static retro_video_refresh_t g_leap_orig_vid = NULL;\n"
               "static retro_audio_sample_batch_t g_leap_orig_aud = NULL;\n"
               "static uint16_t g_leap_fb320[320 * 240] __attribute__((aligned(16)));\n"
@@ -353,7 +585,7 @@ jobs:
               "static int s_rs_prev_l = 0, s_rs_prev_r = 0;\n\n"
               "static FILE *g_ntfp = NULL;\n"
               "static uint64_t g_n_win_u = 0, g_n_pre_u = 0, g_n_emu_u = 0, g_n_exec_u = 0;\n"
-              "static uint32_t g_n_sec = 0, g_n_fps = 0, g_n_vreal = 0, g_n_vskp = 0;\n"
+              "static uint32_t g_n_sec = 0, g_n_fps = 0, g_n_vreal = 0, g_n_vskp = 0, g_n_tot_frames = 0;\n"
               "static uint32_t g_n_gpu2d_u = 0, g_n_gpu3d_u = 0, g_n_spu_u = 0;\n"
               "static uint32_t g_n_blt_u = 0, g_n_vcb_u = 0, g_n_blk_u = 0, g_n_in_aud_f = 0;\n"
               "static int g_leap_tch_x = -1, g_leap_tch_y = -1, g_leap_tch_down = 0;\n\n"
@@ -413,7 +645,7 @@ jobs:
               "   if (!g_ntfp) {\n"
               '      g_ntfp = fopen("/tmp/nds_telemetry.log", "w");\n'
               "      if (g_ntfp) {\n"
-              '         fprintf(g_ntfp, "=== DeSmuME-2015 LeapsterGS V1 (ARMv7 JIT + Bottom-Only 320x240 SWAR + 1:1 Pointer Touch + 60Hz Audio) ===\\n");\n'
+              '         fprintf(g_ntfp, "=== DeSmuME-2015 LeapsterGS V2 (68MB RAM Diet + JIT_MAPPED Fix + 320x240 SWAR + 1:1 Touch + 60Hz Audio) ===\\n");\n'
               '         fprintf(g_ntfp, "sec | wall | emu_ms | fps | r/skp | jit/blk | btm_eng | cpu_ms | gpu2d | gpu3d | spu_ms | blt_ms | vcb_ms | aud_ms | blk_ms | touch\\n");\n'
               "         fflush(g_ntfp);\n"
               "      }\n"
@@ -502,6 +734,7 @@ jobs:
               "static void leap_nds_pre(void) {\n"
               "   current_layout = LAYOUT_BOTTOM_ONLY;\n"
               "   quick_switch_enable = false;\n"
+              "   if (g_n_tot_frames == 0) leap_boot_mark(50, \"retro_run frame 1 enter\");\n"
               "   g_n_pre_u = leap_nds_us();\n"
               "   if (!g_n_win_u) {\n"
               "      leap_nds_open_log();\n"
@@ -509,6 +742,8 @@ jobs:
               "   }\n"
               "}\n\n"
               "static void leap_nds_post(void) {\n"
+              "   if (g_n_tot_frames == 0) leap_boot_mark(51, \"retro_run frame 1 complete!\");\n"
+              "   g_n_tot_frames++;\n"
               "   uint64_t u = leap_nds_us();\n"
               "   if (g_n_pre_u && u > g_n_pre_u) g_n_emu_u += (u - g_n_pre_u);\n"
               "   g_n_fps++;\n"
@@ -557,6 +792,23 @@ jobs:
           )
           assert n_v == 1 and n_a == 1, f"Failed to hook video/audio callbacks (n_v={n_v}, n_a={n_a})"
 
+          # Hook retro_init with crash signal handler + RAII boot scope
+          m_ri = re.search(r"\bvoid\s+(?:RETRO_CALLCONV\s+)?retro_init\s*\(\s*(?:void)?\s*\)\s*\{", lr)
+          assert m_ri is not None, "Could not find retro_init in libretro.cpp"
+          ri_b = lr.index("{", m_ri.start())
+          ri_inj = (
+              '\n   unlink("/tmp/nds_boot.log");\n'
+              "   leap_install_crash_handlers();\n"
+              '   if (access("/tmp/nds_force_interp", F_OK) == 0) {\n'
+              "      g_leap_force_interp_latch = true;\n"
+              "      g_leap_allow_jit = false;\n"
+              '      unlink("/tmp/nds_force_interp");\n'
+              '      leap_boot_mark(5, "AUTO-FALLBACK: /tmp/nds_force_interp -> INTERPRETER");\n'
+              "   }\n"
+              '   LeapBootScope _bs_init(10, "retro_init enter", "retro_init exit");\n'
+          )
+          lr = lr[:ri_b + 1] + ri_inj + lr[ri_b + 1:]
+
           m_cv = re.search(r"\b(?:static\s+)?void\s+check_variables\s*\([^;{}]*\)\s*\{", lr)
           assert m_cv is not None, "Could not find check_variables in libretro.cpp"
           cv_b = lr.index("{", m_cv.start())
@@ -564,11 +816,13 @@ jobs:
           cv_tail = (
               "\n   {\n"
               '      struct retro_variable _jvar = { "desmume_cpu_mode", 0 };\n'
-              '      if (environ_cb && environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &_jvar) && _jvar.value && !strcmp(_jvar.value, "interpreter"))\n'
+              '      if (g_leap_force_interp_latch || (environ_cb && environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &_jvar) && _jvar.value && !strcmp(_jvar.value, "interpreter")))\n'
               "         g_leap_allow_jit = false;\n"
               "      else\n"
               "         g_leap_allow_jit = true;\n"
               "   }\n"
+              "   scale = 1;\n"
+              "   hybrid_layout_scale = 1;\n"
               "   current_layout = LAYOUT_BOTTOM_ONLY;\n"
               "   quick_switch_enable = false;\n"
               "   mouse_enable = false;\n"
@@ -603,10 +857,12 @@ jobs:
           gi_var = m_rlg.group(1)
           rlg_b = lr.index("{", m_rlg.start())
           load_log_inj = (
-              f"\n   current_layout = LAYOUT_BOTTOM_ONLY;\n"
+              f'\n   LeapBootScope _bs_load(30, "retro_load_game enter", "retro_load_game exit");\n'
+              f"   current_layout = LAYOUT_BOTTOM_ONLY;\n"
               f"   quick_switch_enable = false;\n"
               f"   g_leap_btm_src = NULL;\n"
               f"   g_leap_cap_hold = 0;\n"
+              f"   g_n_tot_frames = 0;\n"
               f"   memset(g_leap_fb320, 0, sizeof(g_leap_fb320));\n"
               f"   s_rs_pos = 0; s_rs_prev_l = 0; s_rs_prev_r = 0;\n"
               + fast_cfg_block +
@@ -633,16 +889,32 @@ jobs:
           lr = lr[:run_b + 1] + "\n   leap_nds_pre();\n" + run_seg + "\n   leap_nds_post();\n" + lr[run_e:]
 
           write_src(lr_p, lr)
-          log_msg(f"SUCCESS 4: Patched src/libretro/libretro.cpp (SET_GEOMETRY={n_sg}, SwapScreen btm capture, touch_arity={stp_arity}, proc_inp={has_proc_inp}, 320x240 SWAR + 69530 Audio)!")
+          log_msg(f"SUCCESS 4: Patched src/libretro/libretro.cpp (boot/crash logger, SET_GEOMETRY={n_sg}, SwapScreen btm capture, 320x240 SWAR + 69530 Audio)!")
 
-          with open("../../build_desmume_v1_report.txt", "a", encoding="utf-8") as rf:
-              rf.write("=== DESMUME-2015 V1 PATCH SUMMARY ===\n")
+          with open("../../build_desmume_v2_report.txt", "a", encoding="utf-8") as rf:
+              rf.write("=== DESMUME-2015 V2 PATCH SUMMARY ===\n")
               for line in report_lines:
                   rf.write(line + "\n")
           EOF
 
-      - name: Compile Inside Ubuntu 18.04 Container (GLIBC <= 2.17 + Cortex-A9 ARMv7 JIT + Stripped .so)
+      - name: Compile Inside Ubuntu 18.04 Container & Generate .info File
         run: |
+          cat << 'INFO_EOF' > desmume2015_libretro.info
+          display_name = "Nintendo - DS (DeSmuME 2015)"
+          authors = "YopYop156|Zeromus|DeSmuME team"
+          supported_extensions = "nds|bin"
+          corename = "DeSmuME 2015"
+          manufacturer = "Nintendo"
+          categories = "Emulator"
+          systemname = "Nintendo DS"
+          systemid = "nds"
+          database = "Nintendo - Nintendo DS|Nintendo - Nintendo DS Decrypted|Nintendo - Nintendo DS (Download Play)"
+          license = "GPLv2+"
+          permissions = "dynarec_optional"
+          display_version = "SVN"
+          supports_no_game = "false"
+          INFO_EOF
+
           docker run --rm -v "$PWD:/work" -w /work/desmume_src/desmume ubuntu:18.04 bash -c '
             set -e -o pipefail
             apt-get update
@@ -654,38 +926,43 @@ jobs:
               DESMUME_JIT=0 \
               CC="arm-linux-gnueabi-gcc" \
               CXX="arm-linux-gnueabi-g++" \
-              -j$(nproc) 2>&1 | tee ../../build_desmume_v1.log
+              -j$(nproc) 2>&1 | tee ../../build_desmume_v2.log
 
-            echo "=== ARMV7 DYNAREC OBJECTS AUDIT ===" >> ../../build_desmume_v1_report.txt
-            ls -lh src/utils/arm_arm/arm_jit.o src/utils/arm_arm/arm_gen.o >> ../../build_desmume_v1_report.txt
+            echo "=== ELF SECTION & BSS RAM FOOTPRINT AUDIT ===" >> ../../build_desmume_v2_report.txt
+            arm-linux-gnueabi-size -A desmume2015_libretro.so >> ../../build_desmume_v2_report.txt
 
-            echo "=== DYNAMIC EXPORTED SYMBOLS AUDIT (link.T: retro_* ONLY) ===" >> ../../build_desmume_v1_report.txt
-            arm-linux-gnueabi-nm -D desmume2015_libretro.so | grep " T " >> ../../build_desmume_v1_report.txt
+            echo "=== ARMV7 DYNAREC OBJECTS AUDIT ===" >> ../../build_desmume_v2_report.txt
+            ls -lh src/utils/arm_arm/arm_gen.o src/utils/arm_arm/arm_jit.o >> ../../build_desmume_v2_report.txt
+
+            echo "=== DYNAMIC EXPORTED SYMBOLS AUDIT (link.T: retro_* ONLY) ===" >> ../../build_desmume_v1_tmp_sym.txt
+            cat ../../build_desmume_v1_tmp_sym.txt >> ../../build_desmume_v2_report.txt
+            rm -f ../../build_desmume_v1_tmp_sym.txt
             arm-linux-gnueabi-nm -D desmume2015_libretro.so | grep -q " T retro_run"
             arm-linux-gnueabi-nm -D desmume2015_libretro.so | grep -q " T retro_load_game"
 
-            echo "=== GLIBC VERSIONS AUDIT (MUST BE <= GLIBC_2.17) ===" >> ../../build_desmume_v1_report.txt
-            arm-linux-gnueabi-objdump -T desmume2015_libretro.so | grep -o "GLIBC_[0-9.]*" | sort -uV >> ../../build_desmume_v1_report.txt
+            echo "=== GLIBC VERSIONS AUDIT (MUST BE <= GLIBC_2.17) ===" >> ../../build_desmume_v2_report.txt
+            arm-linux-gnueabi-objdump -T desmume2015_libretro.so | grep -o "GLIBC_[0-9.]*" | sort -uV >> ../../build_desmume_v2_report.txt
             if arm-linux-gnueabi-objdump -T desmume2015_libretro.so | grep -Eq "GLIBC_2\.(1[89]|[2-9][0-9])"; then
               echo "ERROR: Found GLIBC > 2.17 symbol!" >&2
               arm-linux-gnueabi-objdump -T desmume2015_libretro.so | grep -E "GLIBC_2\.(1[89]|[2-9][0-9])" >&2
               exit 1
             fi
 
-            echo "=== BINARY SIZE (UNSTRIPPED -> STRIPPED) ===" >> ../../build_desmume_v1_report.txt
-            ls -lh desmume2015_libretro.so >> ../../build_desmume_v1_report.txt
+            echo "=== BINARY SIZE (UNSTRIPPED -> STRIPPED) ===" >> ../../build_desmume_v2_report.txt
+            ls -lh desmume2015_libretro.so >> ../../build_desmume_v2_report.txt
             arm-linux-gnueabi-strip -s desmume2015_libretro.so
-            ls -lh desmume2015_libretro.so >> ../../build_desmume_v1_report.txt
+            ls -lh desmume2015_libretro.so >> ../../build_desmume_v2_report.txt
             cp desmume2015_libretro.so ../../desmume2015_libretro.so
           '
-          ls -lh desmume2015_libretro.so build_desmume_v1.log build_desmume_v1_report.txt
+          ls -lh desmume2015_libretro.so desmume2015_libretro.info build_desmume_v2.log build_desmume_v2_report.txt
 
-      - name: Upload DeSmuME V1 Core + Build Log + Audit Report
+      - name: Upload DeSmuME V2 Core + Info + Build Log + Audit Report
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: desmume2015_libretro_v1
+          name: desmume2015_libretro_v2
           path: |
             desmume2015_libretro.so
-            build_desmume_v1.log
-            build_desmume_v1_report.txt
+            desmume2015_libretro.info
+            build_desmume_v2.log
+            build_desmume_v2_report.txt
