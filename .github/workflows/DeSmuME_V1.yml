@@ -42,18 +42,21 @@ jobs:
               with open(path, "w", encoding="latin-1") as f:
                   f.write(text)
 
-          def find_matching_brace(text, open_idx):
-              assert text[open_idx] == "{", f"Expected '{{' at {open_idx}"
+          def find_matching_delim(text, open_idx, open_ch="{", close_ch="}"):
+              assert text[open_idx] == open_ch, f"Expected {open_ch!r} at {open_idx}"
               depth = 0
               for idx in range(open_idx, len(text)):
                   ch = text[idx]
-                  if ch == "{":
+                  if ch == open_ch:
                       depth += 1
-                  elif ch == "}":
+                  elif ch == close_ch:
                       depth -= 1
                       if depth == 0:
                           return idx
-              raise AssertionError("Unmatched '{' in C/C++ source")
+              raise AssertionError(f"Unmatched {open_ch!r} in C/C++ source")
+
+          def find_matching_brace(text, open_idx):
+              return find_matching_delim(text, open_idx, "{", "}")
 
           # 1A. Export ONLY libretro API entry points under -fvisibility=hidden
           lr_patched = 0
@@ -265,6 +268,7 @@ jobs:
 
           # 4. Patch src/libretro/libretro.cpp:
           #    - Lock current_layout = LAYOUT_BOTTOM_ONLY & capture bottom framebuffer pointer cleanly via SwapScreen()
+          #    - Parenthesis-balanced suppression of RETRO_ENVIRONMENT_SET_GEOMETRY
           #    - SWAR 256x192 -> 320x240 BGR555 -> RGB565 blitter + ScummVM-style 1:1 RETRO_DEVICE_POINTER touch
           #    - Brace-safe check_variables tail (NO mid-function unbraced statement edits!)
           #    - GLIBC<=2.17 math wrappers + 69530 I2S audio resampler + 1 Hz telemetry
@@ -282,10 +286,20 @@ jobs:
               lr
           )
 
-          lr = lr.replace(
-              "environ_cb(RETRO_ENVIRONMENT_SET_GEOMETRY,",
-              "(0 && environ_cb(RETRO_ENVIRONMENT_SET_GEOMETRY,"
-          )
+          # Parenthesis-balanced wrapper around every environ_cb(RETRO_ENVIRONMENT_SET_GEOMETRY, ...) call
+          pos_sg = 0
+          n_sg = 0
+          while True:
+              m_sg = re.search(r"\benviron_cb\s*\(\s*RETRO_ENVIRONMENT_SET_GEOMETRY\b", lr[pos_sg:])
+              if not m_sg:
+                  break
+              call_start = pos_sg + m_sg.start()
+              open_p = lr.index("(", call_start)
+              close_p = find_matching_delim(lr, open_p, "(", ")")
+              wrapped_sg = f"(false && {lr[call_start : close_p + 1]})"
+              lr = lr[:call_start] + wrapped_sg + lr[close_p + 1 :]
+              pos_sg = call_start + len(wrapped_sg)
+              n_sg += 1
 
           m_swp = re.search(
               r"\bstatic\s+void\s+SwapScreen\s*\(\s*uint16_t\s*\*\s*(\w+)\s*,\s*const\s+uint16_t\s*\*\s*(\w+)\s*,\s*uint32_t\s+(\w+)\s*\)\s*\{",
@@ -543,7 +557,6 @@ jobs:
           )
           assert n_v == 1 and n_a == 1, f"Failed to hook video/audio callbacks (n_v={n_v}, n_a={n_a})"
 
-          # Brace-safe tail injection at the end of check_variables (zero edits to internal unbraced if/else chains!)
           m_cv = re.search(r"\b(?:static\s+)?void\s+check_variables\s*\([^;{}]*\)\s*\{", lr)
           assert m_cv is not None, "Could not find check_variables in libretro.cpp"
           cv_b = lr.index("{", m_cv.start())
@@ -620,7 +633,7 @@ jobs:
           lr = lr[:run_b + 1] + "\n   leap_nds_pre();\n" + run_seg + "\n   leap_nds_post();\n" + lr[run_e:]
 
           write_src(lr_p, lr)
-          log_msg(f"SUCCESS 4: Patched src/libretro/libretro.cpp (brace-safe check_variables, SwapScreen btm capture, touch_arity={stp_arity}, proc_inp={has_proc_inp}, 320x240 SWAR + 69530 Audio)!")
+          log_msg(f"SUCCESS 4: Patched src/libretro/libretro.cpp (SET_GEOMETRY={n_sg}, SwapScreen btm capture, touch_arity={stp_arity}, proc_inp={has_proc_inp}, 320x240 SWAR + 69530 Audio)!")
 
           with open("../../build_desmume_v1_report.txt", "a", encoding="utf-8") as rf:
               rf.write("=== DESMUME-2015 V1 PATCH SUMMARY ===\n")
