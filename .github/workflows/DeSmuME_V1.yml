@@ -646,15 +646,17 @@ jobs:
           aj_cpp, _ = replace_memset_size(aj_cpp, r"[^,()]*MAIN_MEM[^,()]*", "sizeof(JIT.MAIN_MEM)")
           aj_cpp, _ = replace_memset_size(aj_cpp, r"[^,()]*JIT_MEM[^,()]*", "(2 * 0x4000 * sizeof(uintptr_t*))")
 
-          jit_helper = (
-              "\n#include <stdint.h>\n"
+          jit_prof_hdr = (
+              "#include <stdint.h>\n"
               'extern "C" { uint64_t leap_nds_us(void); void leap_nds_add_jit(uint32_t dt_us); }\n'
               "struct LeapJitCompileScope {\n"
               "   uint64_t _t0;\n"
               "   LeapJitCompileScope() : _t0(leap_nds_us()) {}\n"
               "   ~LeapJitCompileScope() { leap_nds_add_jit((uint32_t)(leap_nds_us() - _t0)); }\n"
               "};\n"
-              "static void leap_fix_jit_mem_mirrors(void) {\n"
+          )
+          jit_mirror_helper = (
+              "\nstatic void leap_fix_jit_mem_mirrors(void) {\n"
               "#ifdef MAPPED_JIT_FUNCS\n"
               "   for (int _p = 0; _p < 2; ++_p) {\n"
               "      for (u32 _b = 0; _b < 0x400u; ++_b) JIT_struct::JIT_MEM[_p][0x0800u + _b] = &JIT.MAIN_MEM[(_b & 0xFFu) << 13];\n"
@@ -676,12 +678,12 @@ jobs:
           assert m_ajr is not None
           ajr_b = aj_cpp.index("{", m_ajr.start())
           ins_pos = m_aji.start() if (m_aji and m_aji.start() < m_ajr.start()) else m_ajr.start()
-          aj_cpp = aj_cpp[:ins_pos] + jit_helper + aj_cpp[ins_pos : ajr_b + 1] + "\n   LeapJitMirrorScope _ljms_rst;\n" + aj_cpp[ajr_b + 1:]
+          aj_cpp = aj_cpp[:ins_pos] + jit_mirror_helper + aj_cpp[ins_pos : ajr_b + 1] + "\n   LeapJitMirrorScope _ljms_rst;\n" + aj_cpp[ajr_b + 1:]
 
           m_ajc = re.search(r"template\s*<\s*int\s+PROCNUM\s*>\s*u32\s+arm_jit_compile\s*\(\s*\)\s*\{", aj_cpp)
           assert m_ajc is not None
           ajc_b = aj_cpp.index("{", m_ajc.start())
-          aj_cpp = aj_cpp[:ajc_b + 1] + "\n   LeapJitCompileScope _ljcs;\n" + aj_cpp[ajc_b + 1:]
+          aj_cpp = jit_prof_hdr + aj_cpp[:ajc_b + 1] + "\n   LeapJitCompileScope _ljcs;\n" + aj_cpp[ajc_b + 1:]
           write_src("src/utils/arm_arm/arm_jit.cpp", aj_cpp)
 
           if os.path.exists("src/utils/arm_arm/arm_gen.cpp"):
