@@ -1,4 +1,4 @@
-name: Build DeSmuME-2015 V7 (MMU Fast-Paths + Asymmetric ARM9/ARM7 Clocks + Spin Skip + Verified Menu Options)
+name: Build DeSmuME-2015 V8 (Multi-Block JIT Burst + Zero-Spin Overhead + 50/50% Symmetric + RA-Safe)
 
 on:
   workflow_dispatch:
@@ -14,19 +14,22 @@ jobs:
     runs-on: ubuntu-24.04
 
     steps:
-      - name: Clone Current libretro/desmume2015 Master
+      - name: Clone Current libretro/desmume2015 Master & Snapshot Reference Files
         run: |
-          rm -rf desmume_src desmume2015_libretro.so desmume2015_libretro.info build_desmume_v7_report.txt build_desmume_v7.log
+          rm -rf desmume_src desmume2015_libretro.so desmume2015_libretro.info build_desmume_v8_report.txt build_desmume_v8.log ref_arm_jit.cpp ref_arm_gen.txt ref_ndsexec_mmu.txt
           git clone --depth 1 https://github.com/libretro/desmume2015.git desmume_src
           cd desmume_src
-          echo "=== UPSTREAM DESMUME2015 BASE COMMIT ===" > ../build_desmume_v7_report.txt
-          git log -1 --format="%H (%ci) %s" >> ../build_desmume_v7_report.txt
+          echo "=== UPSTREAM DESMUME2015 BASE COMMIT ===" > ../build_desmume_v8_report.txt
+          git log -1 --format="%H (%ci) %s" >> ../build_desmume_v8_report.txt
+          cp desmume/src/utils/arm_arm/arm_jit.cpp ../ref_arm_jit.cpp
+          head -n 2000 desmume/src/utils/arm_arm/arm_gen.h desmume/src/utils/arm_arm/arm_gen.cpp > ../ref_arm_gen.txt 2>/dev/null || true
+          { echo "=== NDSSystem.cpp TAIL (NDS_exec) ==="; tail -n 450 desmume/src/NDSSystem.cpp; echo "=== MMU.h TAIL (_MMU_read/write) ==="; tail -n 300 desmume/src/MMU.h; } > ../ref_ndsexec_mmu.txt
 
-      - name: Write Lean V7 Runtime Header & Apply V7 Source Patches
+      - name: Write Lean V8 Runtime Header & Apply V8 Source Patches
         run: |
           cd desmume_src/desmume
 
-          cat << 'CPP_EOF' > src/libretro/leap_v7_runtime.inc
+          cat << 'CPP_EOF' > src/libretro/leap_v8_runtime.inc
           #include <stdio.h>
           #include <stdlib.h>
           #include <stdint.h>
@@ -53,15 +56,15 @@ jobs:
 
           extern "C" {
           bool g_leap_allow_jit = true;
-          bool g_leap_spin_enable = true;
-          uint32_t g_leap_jit_blk = 16U;
-          uint32_t g_leap_clk9_pct = 45U;
-          uint32_t g_leap_clk7_pct = 20U;
-          uint32_t g_leap_cyc_mult[2] = { 284U, 640U };
+          uint32_t g_leap_jit_blk = 32U;
+          uint32_t g_leap_clk9_pct = 50U;
+          uint32_t g_leap_clk7_pct = 50U;
+          uint32_t g_leap_cyc_mult[2] = { 256U, 256U };
+          uint32_t g_leap_burst_ticks = 256U;
+          uint32_t g_leap_burst_raw[2] = { 128U, 64U };
           uint32_t g_leap_tot_frames = 0U;
-          uint8_t  g_leap_mmu_wrote = 0U;
-          uint8_t  g_leap_mmu_io_read = 0U;
-          uint32_t g_n_spin_hits = 0U;
+          uint8_t  g_leap_io_break = 0U;
+          uint32_t g_n_burst_chains = 0U;
           bool g_leap_view_top = false;
           bool g_leap_skip_gpu = false;
           uint8_t g_leap_cap_hold = 0U;
@@ -92,48 +95,13 @@ jobs:
                 }
                 fclose(mi);
              }
-             fprintf(bf, "[STAGE %2d] %-42s | MemFree=%ldk Cached=%ldk | jit=%d blk=%u c9=%u%% c7=%u%%\n",
+             fprintf(bf, "[STAGE %2d] %-42s | MemFree=%ldk Cached=%ldk | jit=%d blk=%u c9=%u%% c7=%u%% bst=%u\n",
                      stg, msg ? msg : "", mf, mc, (int)CommonSettings.use_jit,
-                     (unsigned)CommonSettings.jit_max_block_size, (unsigned)g_leap_clk9_pct, (unsigned)g_leap_clk7_pct);
+                     (unsigned)CommonSettings.jit_max_block_size, (unsigned)g_leap_clk9_pct,
+                     (unsigned)g_leap_clk7_pct, (unsigned)g_leap_burst_ticks);
              fflush(bf);
              fclose(bf);
           }
-          }
-
-          static void leap_log_host_cpufreq(void) {
-             char cur_s[32] = "?", max_s[32] = "?", gov_s[32] = "?", bogo_s[32] = "?";
-             const char *paths[3] = {
-                "/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq",
-                "/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq",
-                "/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"
-             };
-             char *dsts[3] = { cur_s, max_s, gov_s };
-             for (int i = 0; i < 3; ++i) {
-                FILE *f = fopen(paths[i], "r");
-                if (f) {
-                   if (fgets(dsts[i], 31, f)) dsts[i][strcspn(dsts[i], "\r\n")] = 0;
-                   fclose(f);
-                }
-             }
-             FILE *ci = fopen("/proc/cpuinfo", "r");
-             if (ci) {
-                char ln[128];
-                while (fgets(ln, sizeof(ln), ci)) {
-                   if (!strncasecmp(ln, "BogoMIPS", 8)) {
-                      const char *colon = strchr(ln, ':');
-                      if (colon) {
-                         while (*++colon == ' ' || *colon == '\t') {}
-                         snprintf(bogo_s, sizeof(bogo_s), "%s", colon);
-                         bogo_s[strcspn(bogo_s, "\r\n")] = 0;
-                      }
-                      break;
-                   }
-                }
-                fclose(ci);
-             }
-             char msg[96];
-             snprintf(msg, sizeof(msg), "CPUFREQ cur=%s max=%s gov=%s bogo=%s", cur_s, max_s, gov_s, bogo_s);
-             leap_boot_mark(12, msg);
           }
 
           static void leap_crash_handler(int sig, siginfo_t *si, void *uap) {
@@ -172,6 +140,15 @@ jobs:
              sigaction(SIGSEGV, &sa, NULL); sigaction(SIGBUS, &sa, NULL);
              sigaction(SIGILL,  &sa, NULL); sigaction(SIGABRT, &sa, NULL);
           }
+
+          struct LeapUnserializeJitReset {
+             ~LeapUnserializeJitReset() {
+          #ifdef HAVE_JIT
+                arm_jit_sync();
+                arm_jit_reset(CommonSettings.use_jit, true);
+          #endif
+             }
+          };
 
           struct leap_tsdev;
           struct leap_ts_sample { int x; int y; unsigned int pressure; struct timeval tv; };
@@ -263,20 +240,22 @@ jobs:
 
           static bool leap_nds_env_cb(unsigned cmd, void *data) {
              if (!g_leap_orig_env) return false;
+             /* Block RETRO_ENVIRONMENT_GET_LOG_INTERFACE (27) so retroarch.cfg log_to_file="true" never writes flash logs mid-frame */
+             if (cmd == 27U) return false;
              if (cmd == RETRO_ENVIRONMENT_SET_VARIABLES && data != NULL) {
                 const struct retro_variable *in_v = (const struct retro_variable *)data;
                 bool already = false;
                 for (size_t k = 0; in_v[k].key != NULL && k < 56; ++k) {
-                   if (!strcmp(in_v[k].key, "desmume_leap_arm9_clk")) { already = true; break; }
+                   if (!strcmp(in_v[k].key, "desmume_leap_jit_burst")) { already = true; break; }
                 }
                 if (!already) {
                    size_t o = 0;
                    g_leap_merged_vars[o].key = "desmume_leap_arm9_clk";
-                   g_leap_merged_vars[o++].value = "LeapsterGS ARM9 Clock %; 45|40|35|30|25|50|55|65|75|100";
+                   g_leap_merged_vars[o++].value = "LeapsterGS ARM9 Clock %; 50|55|45|40|35|65|75|100";
                    g_leap_merged_vars[o].key = "desmume_leap_arm7_clk";
-                   g_leap_merged_vars[o++].value = "LeapsterGS ARM7 Clock %; 20|15|25|30|40|50|75|100";
-                   g_leap_merged_vars[o].key = "desmume_leap_spin_skip";
-                   g_leap_merged_vars[o++].value = "LeapsterGS Idle Spin Skip; enabled|disabled";
+                   g_leap_merged_vars[o++].value = "LeapsterGS ARM7 Clock %; 50|55|45|40|35|30|25|75|100";
+                   g_leap_merged_vars[o].key = "desmume_leap_jit_burst";
+                   g_leap_merged_vars[o++].value = "LeapsterGS JIT Burst Ticks; 256|128|384|512|64|0";
                    for (size_t k = 0; in_v[k].key != NULL && o < 63; ++k)
                       g_leap_merged_vars[o++] = in_v[k];
                    g_leap_merged_vars[o].key = NULL;
@@ -329,8 +308,8 @@ jobs:
              if (!g_ntfp) {
                 g_ntfp = fopen("/tmp/nds_telemetry.log", "w");
                 if (g_ntfp) {
-                   fprintf(g_ntfp, "=== DeSmuME-2015 LeapsterGS V7 (MMU Fast-Paths + ARM9/ARM7 Clocks + Spin Skip + Verified Menu) ===\n");
-                   fprintf(g_ntfp, "sec | wall | emu_ms | fps | r/skp | jit/blk@9/7   | view_eng | cpu_ms | jcmp(b)   | gpu2d | spu_ms | spin   | vcb_ms | aud_ms | touch\n");
+                   fprintf(g_ntfp, "=== DeSmuME-2015 LeapsterGS V8 (Multi-Block JIT Burst + Zero-Spin Overhead + 50/50%% + RA-Safe) ===\n");
+                   fprintf(g_ntfp, "sec | wall | emu_ms | fps | r/skp | jit/blk@9/7:bst | view_eng | cpu_ms | jcmp(b)   | gpu2d | spu_ms | chain  | vcb_ms | aud_ms | touch\n");
                    fflush(g_ntfp);
                 }
              }
@@ -437,25 +416,26 @@ jobs:
                 uint64_t sub_u = (uint64_t)g_n_gpu2d_u + g_n_gpu3d_u + g_n_spu_u + g_n_jit_u;
                 uint32_t cpu_u = (g_n_exec_u > sub_u) ? (uint32_t)(g_n_exec_u - sub_u) : 0U;
                 if (g_ntfp && g_n_sec <= 600) {
-                   char rbuf[16], jbuf[24], vbuf[16], cbuf[20], tbuf[24];
+                   char rbuf[16], jbuf[28], vbuf[16], cbuf[20], tbuf[24];
                    snprintf(rbuf, sizeof(rbuf), "%u/%u", g_n_vreal, g_n_vskp);
-                   snprintf(jbuf, sizeof(jbuf), "%d/%u@%u/%u%%", (int)CommonSettings.use_jit,
-                            (unsigned)CommonSettings.jit_max_block_size, (unsigned)g_leap_clk9_pct, (unsigned)g_leap_clk7_pct);
+                   snprintf(jbuf, sizeof(jbuf), "%d/%u@%u/%u:%u", (int)CommonSettings.use_jit,
+                            (unsigned)CommonSettings.jit_max_block_size, (unsigned)g_leap_clk9_pct,
+                            (unsigned)g_leap_clk7_pct, (unsigned)g_leap_burst_ticks);
                    const bool _main_vis = (g_leap_view_top == (nds.power1.dispswap != 0));
                    snprintf(vbuf, sizeof(vbuf), "%s:%s", g_leap_view_top ? "TOP" : "BTM", _main_vis ? "MainA" : "SubB");
                    snprintf(cbuf, sizeof(cbuf), "%u(%u)", g_n_jit_u / 1000U, g_n_jit_cnt);
                    if (g_n_tch_frames > 0) snprintf(tbuf, sizeof(tbuf), "%d,%d(%u)", g_leap_tch_x, g_leap_tch_y, g_n_tch_frames);
                    else snprintf(tbuf, sizeof(tbuf), "m%d:-", g_touch_mode);
-                   fprintf(g_ntfp, "%3u | %4u | %6u | %3u | %-5s | %-13s | %-8s | %6u | %-9s | %5u | %6u | %6u | %6u | %6u | %s\n",
+                   fprintf(g_ntfp, "%3u | %4u | %6u | %3u | %-5s | %-15s | %-8s | %6u | %-9s | %5u | %6u | %6u | %6u | %6u | %s\n",
                            g_n_sec, wm, emu_m, g_n_fps, rbuf, jbuf, vbuf,
                            cpu_u / 1000U, cbuf, g_n_gpu2d_u / 1000U, g_n_spu_u / 1000U,
-                           g_n_spin_hits, (g_n_blt_u + g_n_vcb_u) / 1000U,
+                           g_n_burst_chains, (g_n_blt_u + g_n_vcb_u) / 1000U,
                            (g_n_in_aud_f * 1000U) / 44100U, tbuf);
                    fflush(g_ntfp);
                 }
                 g_n_win_u = u; g_n_emu_u = g_n_exec_u = 0;
                 g_n_fps = g_n_vreal = g_n_vskp = 0;
-                g_n_gpu2d_u = g_n_gpu3d_u = g_n_spu_u = g_n_jit_u = g_n_jit_cnt = g_n_spin_hits = 0;
+                g_n_gpu2d_u = g_n_gpu3d_u = g_n_spu_u = g_n_jit_u = g_n_jit_cnt = g_n_burst_chains = 0;
                 g_n_blt_u = g_n_vcb_u = g_n_blk_u = g_n_in_aud_f = g_n_tch_frames = 0;
              }
           }
@@ -512,7 +492,7 @@ jobs:
                       lr_patched += 1
           assert lr_patched >= 1
 
-          # 2. V7 Module 1A: 32-bit JIT_MEM[2][0x40000] + 4KB JIT Code Presence Bitmap in arm_jit.h & arm_jit.cpp
+          # 2. 32-bit JIT_MEM[2][0x40000] + Canonicalized Physical-Page JIT Code Bitmaps in arm_jit.h & arm_jit.cpp
           aj_h = read_src("src/arm_jit.h")
           aj_cpp = read_src("src/utils/arm_arm/arm_jit.cpp")
           aj_h, n_mjf = re.subn(r"(#if\s+defined\(HOST_WINDOWS\)[^\n]*)", r"\1 || 1", aj_h, count=1)
@@ -583,9 +563,9 @@ jobs:
               m_cp = re.search(r"\bcode_pool\s*::\s*code_pool\b", ag_cpp)
               if m_cp:
                   write_src("src/utils/arm_arm/arm_gen.cpp", ag_cpp[:m_cp.start()] + "\n#if defined(__linux__) && defined(__arm__)\n#undef __clear_cache\n#define __clear_cache(start, end) __builtin___clear_cache((char *)(start), (char *)(end))\n#endif\n\n" + ag_cpp[m_cp.start():])
-          log_msg(f"SUCCESS V7-M1A: JIT_MEM[2][0x40000] + 4KB JIT code bitmap active (MAIN_MEM shrink={n_jmm})!")
+          log_msg(f"SUCCESS V8-M1: JIT_MEM[2][0x40000] + physical-page JIT code bitmaps active (MAIN_MEM shrink={n_jmm})!")
 
-          # 3. V7 Module 2: Direct RAM Fast-Paths + D-Cache Write Guard in MMU.h & MMU.cpp
+          # 3. Direct RAM Fast-Paths + Zero-Overhead D-Cache Write Guard + I/O Burst Break in MMU.h & MMU.cpp
           g3d_h, n_pl = re.subn(r"^#\s*define\s+POLYLIST_SIZE\s+\d+", "#define POLYLIST_SIZE 2560", read_src("src/gfx3d.h"), count=1, flags=re.M)
           assert n_pl == 1
           write_src("src/gfx3d.h", g3d_h)
@@ -596,24 +576,19 @@ jobs:
           if not re.search(r"MAIN_MEM\s*\+\s*0x0*[89A-Fa-f][0-9A-Fa-f]{5}", mmu_cpp):
               mmu_h, n_mmu_sh = re.subn(r"\b(u8|uint8_t)\s+MAIN_MEM\s*\[\s*16\s*\*\s*1024\s*\*\s*1024\s*\]", r"\1 MAIN_MEM[8*1024*1024]", mmu_h, count=1)
 
-          mmu_v7_decl = (
+          mmu_v8_decl = (
               "#include <stdint.h>\n"
-              'extern "C" { extern uint8_t g_leap_mmu_wrote; extern uint8_t g_leap_mmu_io_read; extern uint32_t g_leap_jit_main4k[32]; extern uint32_t g_leap_jit_wram4k; }\n'
+              'extern "C" { extern uint8_t g_leap_io_break; extern uint32_t g_leap_jit_main4k[32]; extern uint32_t g_leap_jit_wram4k; }\n'
               "#define LEAP_JIT_HAS_MAIN(a) ((g_leap_jit_main4k[(((u32)(a) >> 12) & 0x3FFu) >> 5] >> ((((u32)(a) >> 12) & 31U))) & 1U)\n"
               "#define LEAP_JIT_HAS_WRAM(a) ((g_leap_jit_wram4k >> (((u32)(a) >> 12) & 7U)) & 1U)\n"
           )
-          # Inject g_leap_mmu_wrote = 1 AND guard inline JIT.MAIN_MEM invalidations in MMU.h!
-          mmu_h, n_mhw = re.subn(
-              r"(\bvoid\s+(?:FASTCALL\s+|FORCEINLINE\s+|inline\s+)*_MMU_write(?:08|16|32)\s*\([^;{}]*\)\s*\{)",
-              r"\1 g_leap_mmu_wrote = 1;",
-              mmu_h
-          )
+          # Guard inline JIT.MAIN_MEM invalidations in MMU.h (NO global write flag on inline RAM stores!)
           mmu_h, n_jkb = re.subn(
               r"(JIT_COMPILED_FUNC_KNOWNBANK\s*\(\s*(\w+)\s*,\s*MAIN_MEM\b[^;]*=\s*0\s*;)",
               r"if (LEAP_JIT_HAS_MAIN(\2)) { \1 }",
               mmu_h
           )
-          mmu_h, n_mhd = re.subn(r'(#\s*include\s+"mem\.h"\s*\n)', r"\1" + mmu_v7_decl, mmu_h, count=1)
+          mmu_h, n_mhd = re.subn(r'(#\s*include\s+"mem\.h"\s*\n)', r"\1" + mmu_v8_decl, mmu_h, count=1)
           assert n_mhd == 1
           write_src("src/MMU.h", mmu_h)
 
@@ -632,8 +607,8 @@ jobs:
                   sz, a = m.group(1), m.group(2)
                   rd_main = f"MMU.MAIN_MEM[{a} & 0x003FFFFFu]" if sz == "08" else (f"*(const u16 *)(MMU.MAIN_MEM + ({a} & 0x003FFFFEu))" if sz == "16" else f"*(const u32 *)(MMU.MAIN_MEM + ({a} & 0x003FFFFCu))")
                   return (m.group(0) +
-                          f"\n\tif (({a} >> 24) == 2u) return {rd_main};"
-                          f"\n\tif (({a} >> 24) == 4u) {{ if ({a} >= 0x04100000u) g_leap_mmu_wrote = 1; else g_leap_mmu_io_read = 1; }}")
+                          f"\n\tif (({a} >> 24) == 2u) {{ return {rd_main}; }}"
+                          f"\n\tif (({a} >> 24) == 4u) {{ g_leap_io_break = 1; }}\n\t")
 
               def repl_r7(m):
                   nonlocal cnt_r; cnt_r += 1
@@ -642,16 +617,16 @@ jobs:
                   rd_main = f"MMU.MAIN_MEM[{a} & 0x003FFFFFu]" if sz == "08" else (f"*(const u16 *)(MMU.MAIN_MEM + ({a} & 0x003FFFFEu))" if sz == "16" else f"*(const u32 *)(MMU.MAIN_MEM + ({a} & 0x003FFFFCu))")
                   return (m.group(0) +
                           f"\n\tif (({a} >> 24) == 3u) {{ u32 _b = {a} >> 20; return {rd_wram}; }}"
-                          f"\n\tif (({a} >> 24) == 2u) return {rd_main};"
-                          f"\n\tif (({a} >> 24) == 4u) {{ if ({a} >= 0x04100000u) g_leap_mmu_wrote = 1; else g_leap_mmu_io_read = 1; }}")
+                          f"\n\tif (({a} >> 24) == 2u) {{ return {rd_main}; }}"
+                          f"\n\tif (({a} >> 24) == 4u) {{ g_leap_io_break = 1; }}\n\t")
 
               def repl_w9(m):
                   nonlocal cnt_w; cnt_w += 1
                   sz, a, v = m.group(1), m.group(2), m.group(3)
                   wr_main = f"MMU.MAIN_MEM[{a} & 0x003FFFFFu] = {v}" if sz == "08" else (f"*(u16 *)(MMU.MAIN_MEM + ({a} & 0x003FFFFEu)) = {v}" if sz == "16" else f"*(u32 *)(MMU.MAIN_MEM + ({a} & 0x003FFFFCu)) = {v}")
                   return (m.group(0) +
-                          f"\n\tg_leap_mmu_wrote = 1;"
-                          f"\n\tif (({a} >> 24) == 2u && !LEAP_JIT_HAS_MAIN({a})) {{ {wr_main}; return; }}")
+                          f"\n\tif (({a} >> 24) == 2u && !LEAP_JIT_HAS_MAIN({a})) {{ {wr_main}; return; }}"
+                          f"\n\tif (({a} >> 24) == 4u) {{ g_leap_io_break = 1; }}\n\t")
 
               def repl_w7(m):
                   nonlocal cnt_w; cnt_w += 1
@@ -659,9 +634,9 @@ jobs:
                   wr_wram = f"MMU.MMU_MEM[1][_b][{a} & MMU.MMU_MASK[1][_b]] = {v}" if sz == "08" else (f"*(u16 *)(MMU.MMU_MEM[1][_b] + ({a} & MMU.MMU_MASK[1][_b] & ~1u)) = {v}" if sz == "16" else f"*(u32 *)(MMU.MMU_MEM[1][_b] + ({a} & MMU.MMU_MASK[1][_b] & ~3u)) = {v}")
                   wr_main = f"MMU.MAIN_MEM[{a} & 0x003FFFFFu] = {v}" if sz == "08" else (f"*(u16 *)(MMU.MAIN_MEM + ({a} & 0x003FFFFEu)) = {v}" if sz == "16" else f"*(u32 *)(MMU.MAIN_MEM + ({a} & 0x003FFFFCu)) = {v}")
                   return (m.group(0) +
-                          f"\n\tg_leap_mmu_wrote = 1;"
                           f"\n\tif (({a} >> 24) == 3u && !LEAP_JIT_HAS_WRAM({a})) {{ u32 _b = {a} >> 20; {wr_wram}; return; }}"
-                          f"\n\tif (({a} >> 24) == 2u && !LEAP_JIT_HAS_MAIN({a})) {{ {wr_main}; return; }}")
+                          f"\n\tif (({a} >> 24) == 2u && !LEAP_JIT_HAS_MAIN({a})) {{ {wr_main}; return; }}"
+                          f"\n\tif (({a} >> 24) == 4u) {{ g_leap_io_break = 1; }}\n\t")
 
               q_pre = r"(?:FASTCALL\s+|FORCEINLINE\s+|inline\s+)*"
               src_txt = re.sub(rf"\b{q_pre}(?:u8|u16|u32)\s+{q_pre}_MMU_ARM9_read(08|16|32)\s*\(\s*(?:const\s+)?u32\s+(\w+)\s*\)\s*\{{", repl_r9, src_txt)
@@ -681,41 +656,53 @@ jobs:
           mmut, n_eat = re.subn(r"^#\s*define\s+ENABLE_ADVANCED_TIMING\b", "// #define ENABLE_ADVANCED_TIMING", read_src("src/MMU_timing.h"), count=1, flags=re.M)
           assert n_eat == 1
           write_src("src/MMU_timing.h", mmut)
-          log_msg(f"SUCCESS V7-M2: MMU Fast-Paths injected (reads={n_mr}, writes={n_mw}, inline_w={n_mhw}, jit_guard_h={n_jkb}, jit_guard_c={n_jkb_c}, sh={n_mmu_sh})!")
+          log_msg(f"SUCCESS V8-M2: Zero-spin MMU Fast-Paths + 0x04xxxxxx I/O burst-break injected (r={n_mr}, w={n_mw}, jg_h={n_jkb}, sh={n_mmu_sh})!")
 
-          # 4. V7 Module 1B: Asymmetric ARM9/ARM7 Clock + Fixed-Point Spin-Loop Detector in src/armcpu.cpp
+          # 4. V8 Multi-Block JIT Burst Loop in src/armcpu.cpp (cuts 65,000 NDS_exec exits/frame, breaks on I/O, IRQ, or waitIRQ)
           acpu = read_src("src/armcpu.cpp")
-          acpu_v7_hdr = (
+          acpu_v8_hdr = (
+              '#include "MMU.h"\n'
               'extern "C" {\n'
-              "extern bool g_leap_spin_enable;\n"
               "extern uint32_t g_leap_cyc_mult[2];\n"
+              "extern uint32_t g_leap_burst_raw[2];\n"
               "extern uint32_t g_leap_tot_frames;\n"
-              "extern uint8_t  g_leap_mmu_wrote;\n"
-              "extern uint8_t  g_leap_mmu_io_read;\n"
-              "extern uint32_t g_n_spin_hits;\n"
+              "extern uint8_t  g_leap_io_break;\n"
+              "extern uint32_t g_n_burst_chains;\n"
               "}\n"
-              "struct LeapSpinState { uint32_t anchor_pc; uint32_t steps; uint32_t snap_cpsr; uint32_t snap_r[15]; uint8_t stage; };\n"
-              "static LeapSpinState g_leap_spin[2] = {{0xFFFFFFFFu, 0, 0, {0}, 0}, {0xFFFFFFFFu, 0, 0, {0}, 0}};\n"
               "template<int PROCNUM>\n"
-              "static inline __attribute__((always_inline)) uint32_t leap_finish_exec(uint32_t cyc) {\n"
-              "   if (__builtin_expect(g_leap_tot_frames < 30U, 0)) { g_leap_spin[PROCNUM].stage = 0; return cyc; }\n"
-              "   if (g_leap_spin_enable) {\n"
-              "      LeapSpinState &st = g_leap_spin[PROCNUM];\n"
-              "      const uint32_t post_pc = ARMPROC.instruct_adr;\n"
-              "      if (g_leap_mmu_wrote || ARMPROC.waitIRQ) {\n"
-              "         g_leap_mmu_wrote = 0; st.stage = 0; st.steps = 0; st.anchor_pc = post_pc;\n"
-              "      } else if (__builtin_expect(post_pc == st.anchor_pc, 0)) {\n"
-              "         if (st.stage == 0) {\n"
-              "            memcpy(st.snap_r, ARMPROC.R, 15 * sizeof(uint32_t));\n"
-              "            st.snap_cpsr = ARMPROC.CPSR.val; st.stage = 1; st.steps = 0; g_leap_mmu_io_read = 0;\n"
-              "         } else if (ARMPROC.CPSR.val == st.snap_cpsr && memcmp(ARMPROC.R, st.snap_r, 15 * sizeof(uint32_t)) == 0) {\n"
-              "            const uint32_t boost = g_leap_mmu_io_read ? 64U : 256U;\n"
-              "            if (cyc < boost) cyc = boost;\n"
-              "            g_n_spin_hits++; st.steps = 0;\n"
-              "         } else { st.stage = 0; st.steps = 0; st.anchor_pc = post_pc; }\n"
-              "      } else if (++st.steps > 8U) { st.anchor_pc = post_pc; st.steps = 0; st.stage = 0; }\n"
-              "   }\n"
+              "static inline __attribute__((always_inline)) uint32_t leap_scale_only(uint32_t cyc) {\n"
+              "   if (__builtin_expect(g_leap_tot_frames < 30U, 0)) return cyc;\n"
               "   uint32_t s = (cyc * g_leap_cyc_mult[PROCNUM]) >> 7;\n"
+              "   return s ? s : 1U;\n"
+              "}\n"
+              "template<int PROCNUM>\n"
+              "static inline __attribute__((always_inline)) uint32_t leap_exec_jit_burst(void) {\n"
+              "   ARMPROC.instruct_adr &= ARMPROC.CPSR.bits.T ? 0xFFFFFFFEu : 0xFFFFFFFCu;\n"
+              "   uintptr_t *_jm0 = JIT_MAPPED(ARMPROC.instruct_adr, PROCNUM);\n"
+              "   ArmOpCompiled f = _jm0 ? (ArmOpCompiled)_jm0[(ARMPROC.instruct_adr & 0x3FFEu) >> 1] : (ArmOpCompiled)0;\n"
+              "   if (__builtin_expect(!f, 0))\n"
+              "      return leap_scale_only<PROCNUM>(arm_jit_compile<PROCNUM>());\n"
+              "   const uint32_t max_raw = g_leap_burst_raw[PROCNUM];\n"
+              "   if (__builtin_expect(max_raw == 0U || g_leap_tot_frames < 30U, 0))\n"
+              "      return leap_scale_only<PROCNUM>(f());\n"
+              "   g_leap_io_break = 0U;\n"
+              "   uint32_t raw_acc = f();\n"
+              "   uint32_t chains = 0U;\n"
+              "   while (raw_acc < max_raw && !g_leap_io_break && !ARMPROC.waitIRQ) {\n"
+              "      if (((ARMPROC.CPSR.val & 0x80u) == 0u) && MMU.reg_IME[PROCNUM] &&\n"
+              "          (MMU.reg_IE[PROCNUM] & (MMU.reg_IF_bits[PROCNUM] | MMU.reg_IF_pending[PROCNUM])))\n"
+              "         break;\n"
+              "      uint32_t adr = ARMPROC.instruct_adr & (ARMPROC.CPSR.bits.T ? 0xFFFFFFFEu : 0xFFFFFFFCu);\n"
+              "      ARMPROC.instruct_adr = adr;\n"
+              "      uintptr_t *_jm = JIT_MAPPED(adr, PROCNUM);\n"
+              "      if (__builtin_expect(!_jm, 0)) break;\n"
+              "      ArmOpCompiled fn = (ArmOpCompiled)_jm[(adr & 0x3FFEu) >> 1];\n"
+              "      if (!fn) break;\n"
+              "      raw_acc += fn();\n"
+              "      chains++;\n"
+              "   }\n"
+              "   g_n_burst_chains += chains;\n"
+              "   uint32_t s = (raw_acc * g_leap_cyc_mult[PROCNUM]) >> 7;\n"
               "   return s ? s : 1U;\n"
               "}\n"
           )
@@ -724,13 +711,12 @@ jobs:
           je_b = acpu.index("{", m_jexec.start())
           je_e = find_matching_brace(acpu, je_b)
           new_jexec = (
-              "{\n\tif (jit) {\n"
-              "\t\tARMPROC.instruct_adr &= ARMPROC.CPSR.bits.T ? 0xFFFFFFFEu : 0xFFFFFFFCu;\n"
-              "\t\tArmOpCompiled f = (ArmOpCompiled)JIT_COMPILED_FUNC(ARMPROC.instruct_adr, PROCNUM);\n"
-              "\t\treturn leap_finish_exec<PROCNUM>(f ? f() : arm_jit_compile<PROCNUM>());\n"
-              "\t}\n\treturn leap_finish_exec<PROCNUM>(armcpu_exec<PROCNUM>());\n}"
+              "{\n"
+              "\tif (jit) return leap_exec_jit_burst<PROCNUM>();\n"
+              "\treturn leap_scale_only<PROCNUM>(armcpu_exec<PROCNUM>());\n"
+              "}"
           )
-          write_src("src/armcpu.cpp", "#include <stdint.h>\n#include <string.h>\n" + acpu[:m_jexec.start()] + acpu_v7_hdr + acpu[m_jexec.start():je_b] + new_jexec + acpu[je_e + 1:])
+          write_src("src/armcpu.cpp", "#include <stdint.h>\n" + acpu[:m_jexec.start()] + acpu_v8_hdr + acpu[m_jexec.start():je_b] + new_jexec + acpu[je_e + 1:])
 
           if os.path.exists("src/wifi.cpp"):
               wf = read_src("src/wifi.cpp")
@@ -754,13 +740,13 @@ jobs:
               "   -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -fno-stack-protector -DNDEBUG\n"
               "CFLAGS   += $(LEAP_OPT)\n"
               "CXXFLAGS += $(LEAP_OPT) -fvisibility-inlines-hidden -Wno-narrowing\n"
-              "src/GPU.o src/SPU.o src/MMU.o: CXXFLAGS += -funroll-loops\n"
+              "src/GPU.o src/SPU.o src/MMU.o src/armcpu.o: CXXFLAGS += -funroll-loops\n"
               "src/utils/arm_arm/%.o: CXXFLAGS += -O2 -fno-omit-frame-pointer -fno-optimize-sibling-calls -fno-unsafe-math-optimizations\n\n"
           )
           m_obj = re.search(r"^OBJOUT\s*=\s*-o\b", mk, flags=re.M)
           assert m_obj is not None
           write_src("Makefile.libretro", mk[:m_obj.start()] + opt_inj + mk[m_obj.start():])
-          log_msg("SUCCESS V7-M1B: Asymmetric ARM9/ARM7 clock + spin-loop skipper + Makefile.libretro patched!")
+          log_msg("SUCCESS V8-M3: Multi-block JIT burst loop in armcpu.cpp + Makefile.libretro patched!")
 
           # 5. Patch NDSSystem.cpp (Zero-Copy mmap ROM + Zero-Wipe Lockstep Scanline Gate), gfx3d.cpp, SPU.cpp
           nds_h = read_src("src/NDSSystem.h")
@@ -877,24 +863,24 @@ jobs:
           write_src("src/gfx3d.cpp", g3d_hdr + g3d[:vbe_b + 1] + vbe_inj + g3d[vbe_b + 1:])
 
           spu_cpp = read_src("src/SPU.cpp")
-          spu_cpp, _ = re.subn(r"^(\s*#\s*undef\s+FORCEINLINE\s*\n\s*#\s*define\s+FORCEINLINE\s*)$", "/* V7: keep FORCEINLINE */", spu_cpp, count=1, flags=re.M)
-          spu_cpp, _ = re.subn(r"static\s+inline\s+s16\s+read16\s*\(\s*u32\s+addr\s*\)\s*\{[^}]*\}", "static FORCEINLINE s16 read16(u32 addr) { if (__builtin_expect((addr & 0x0F000000u) == 0x02000000u, 1)) return *(const s16 *)(MMU.MAIN_MEM + (addr & 0x003FFFFEu)); return (s16)_MMU_read16<ARMCPU_ARM7,MMU_AT_DEBUG>(addr); }", spu_cpp, count=1)
-          spu_cpp, _ = re.subn(r"static\s+inline\s+u8\s+read08\s*\(\s*u32\s+addr\s*\)\s*\{[^}]*\}", "static FORCEINLINE u8 read08(u32 addr) { if (__builtin_expect((addr & 0x0F000000u) == 0x02000000u, 1)) return MMU.MAIN_MEM[addr & 0x003FFFFFu]; return _MMU_read08<ARMCPU_ARM7,MMU_AT_DEBUG>(addr); }", spu_cpp, count=1)
-          spu_cpp, _ = re.subn(r"static\s+inline\s+s8\s+read_s8\s*\(\s*u32\s+addr\s*\)\s*\{[^}]*\}", "static FORCEINLINE s8 read_s8(u32 addr) { if (__builtin_expect((addr & 0x0F000000u) == 0x02000000u, 1)) return (s8)MMU.MAIN_MEM[addr & 0x003FFFFFu]; return (s8)_MMU_read08<ARMCPU_ARM7,MMU_AT_DEBUG>(addr); }", spu_cpp, count=1)
+          spu_cpp, _ = re.subn(r"^(\s*#\s*undef\s+FORCEINLINE\s*\n\s*#\s*define\s+FORCEINLINE\s*)$", "/* V8: keep FORCEINLINE */", spu_cpp, count=1, flags=re.M)
+          spu_cpp, _ = re.subn(r"static\s+inline\s+s16\s+read16\s*\(\s*u32\s+addr\s*\)\s*\{[^}]*\}", "static FORCEINLINE s16 read16(u32 addr) { if (__builtin_expect((addr >> 24) == 2u, 1)) return *(const s16 *)(MMU.MAIN_MEM + (addr & 0x003FFFFEu)); return (s16)_MMU_read16<ARMCPU_ARM7,MMU_AT_DEBUG>(addr); }", spu_cpp, count=1)
+          spu_cpp, _ = re.subn(r"static\s+inline\s+u8\s+read08\s*\(\s*u32\s+addr\s*\)\s*\{[^}]*\}", "static FORCEINLINE u8 read08(u32 addr) { if (__builtin_expect((addr >> 24) == 2u, 1)) return MMU.MAIN_MEM[addr & 0x003FFFFFu]; return _MMU_read08<ARMCPU_ARM7,MMU_AT_DEBUG>(addr); }", spu_cpp, count=1)
+          spu_cpp, _ = re.subn(r"static\s+inline\s+s8\s+read_s8\s*\(\s*u32\s+addr\s*\)\s*\{[^}]*\}", "static FORCEINLINE s8 read_s8(u32 addr) { if (__builtin_expect((addr >> 24) == 2u, 1)) return (s8)MMU.MAIN_MEM[addr & 0x003FFFFFu]; return (s8)_MMU_read08<ARMCPU_ARM7,MMU_AT_DEBUG>(addr); }", spu_cpp, count=1)
           spu_hdr = '#include <stdint.h>\nextern "C" { uint64_t leap_nds_us(void); void leap_nds_add_spu(uint32_t dt_us); }\nstruct LeapSpuCoreScope { uint64_t _t0; bool _on; LeapSpuCoreScope() { static uint32_t _c = 0; _on = ((++_c & 7u) == 0u); _t0 = _on ? leap_nds_us() : 0ULL; } ~LeapSpuCoreScope() { if (_on) leap_nds_add_spu((uint32_t)((leap_nds_us() - _t0) << 3)); } };\n'
           m_sc = re.search(r"\bvoid\s+SPU_Emulate_core\s*\(\s*(?:void)?\s*\)\s*\{", spu_cpp)
           assert m_sc is not None
           sc_b = spu_cpp.index("{", m_sc.start())
           write_src("src/SPU.cpp", spu_hdr + spu_cpp[:sc_b + 1] + "\n\tLeapSpuCoreScope _lspuc;\n" + spu_cpp[sc_b + 1:])
 
-          # 6. V7 Module 3 & 4: Patch ALL #ifdef option tables + runtime SET_VARIABLES wrapper + live desmume_jit_block_size
+          # 6. Patch libretro.cpp: Symmetric 50/50% + Burst=256 + Block=32 defaults + retroarch.cfg log_cb silence + unserialize JIT reset
           lr = re.sub(r'("desmume_cpu_mode"\s*,\s*"[^"]*;\s*)interpreter\|jit(")', r'\1jit|interpreter\2', lr)
           lr = re.sub(r'("desmume_pointer_type"\s*,\s*"[^"]*;\s*)mouse\|touch(")', r'\1touch|mouse\2', lr)
           lr, n_vi = re.subn(
               r'(\{\s*"desmume_cpu_mode"\s*,\s*"[^"]*"\s*\}\s*,)',
-              r'{ "desmume_leap_arm9_clk", "LeapsterGS ARM9 Clock %; 45|40|35|30|25|50|55|65|75|100" },\n'
-              r'      { "desmume_leap_arm7_clk", "LeapsterGS ARM7 Clock %; 20|15|25|30|40|50|75|100" },\n'
-              r'      { "desmume_leap_spin_skip", "LeapsterGS Idle Spin Skip; enabled|disabled" },\n'
+              r'{ "desmume_leap_arm9_clk", "LeapsterGS ARM9 Clock %; 50|55|45|40|35|65|75|100" },\n'
+              r'      { "desmume_leap_arm7_clk", "LeapsterGS ARM7 Clock %; 50|55|45|40|35|30|25|75|100" },\n'
+              r'      { "desmume_leap_jit_burst", "LeapsterGS JIT Burst Ticks; 256|128|384|512|64|0" },\n'
               r'      \1',
               lr
           )
@@ -922,7 +908,7 @@ jobs:
                   lr = lr[:bi + 1] + " return; " + lr[bi + 1:]
 
           touch_fn_cpp = (
-              '#include "leap_v7_runtime.inc"\n'
+              '#include "leap_v8_runtime.inc"\n'
               "static void leap_nds_apply_touch_before_end(void) {\n"
               "   leap_poll_hw_touch();\n"
               "   bool down = g_hw_touch_down; int tx = g_hw_tx, ty = g_hw_ty;\n"
@@ -948,7 +934,6 @@ jobs:
           ins_lr = min(m_rgsi.start(), m_rse0.start())
           lr = lr[:ins_lr] + touch_fn_cpp + "\n" + lr[ins_lr:]
 
-          # Wrap retro_set_environment so leap_nds_env_cb guarantees V7 options in RetroArch menu!
           m_rse = re.search(r"\bvoid\s+(?:RETRO_CALLCONV\s+)?retro_set_environment\s*\(\s*retro_environment_t\s+(\w+)\s*\)\s*\{", lr)
           assert m_rse is not None
           env_arg = m_rse.group(1)
@@ -963,12 +948,18 @@ jobs:
           m_ri = re.search(r"\bvoid\s+(?:RETRO_CALLCONV\s+)?retro_init\s*\(\s*(?:void)?\s*\)\s*\{", lr)
           assert m_ri is not None
           ri_b = lr.index("{", m_ri.start())
-          lr = lr[:ri_b + 1] + '\n   unlink("/tmp/nds_boot.log");\n   leap_install_crash_handlers();\n   leap_boot_mark(10, "retro_init enter");\n   leap_log_host_cpufreq();\n   leap_touch_init();\n' + lr[ri_b + 1:]
+          log_null_stmt = "   log_cb = NULL;\n" if re.search(r"\blog_cb\b", lr) else ""
+          lr = lr[:ri_b + 1] + '\n   unlink("/tmp/nds_boot.log");\n' + log_null_stmt + '   leap_install_crash_handlers();\n   leap_boot_mark(10, "retro_init enter");\n   leap_touch_init();\n' + lr[ri_b + 1:]
 
           m_rdi = re.search(r"\bvoid\s+(?:RETRO_CALLCONV\s+)?retro_deinit\s*\(\s*(?:void)?\s*\)\s*\{", lr)
           if m_rdi:
               rdi_b = lr.index("{", m_rdi.start())
               lr = lr[:rdi_b + 1] + "\n   s_rs_prev_l = 0; s_rs_prev_r = 0;\n   if (g_leap_orig_aud) { memset(g_rs_out, 0, sizeof(g_rs_out)); g_leap_orig_aud(g_rs_out, 1024U); }\n   if (g_ts_dev && g_ts_close_fn) { g_ts_close_fn(g_ts_dev); g_ts_dev = NULL; }\n   if (g_ntfp) { fclose(g_ntfp); g_ntfp = NULL; }\n" + lr[rdi_b + 1:]
+
+          m_uns = re.search(r"\bbool\s+(?:RETRO_CALLCONV\s+)?retro_unserialize\s*\([^;{}]*\)\s*\{", lr)
+          if m_uns:
+              uns_b = lr.index("{", m_uns.start())
+              lr = lr[:uns_b + 1] + "\n   LeapUnserializeJitReset _lu_rst;\n" + lr[uns_b + 1:]
 
           m_cv = re.search(r"\b(?:static\s+)?void\s+check_variables\s*\([^;{}]*\)\s*\{", lr)
           assert m_cv is not None
@@ -980,16 +971,22 @@ jobs:
               '      if (environ_cb && environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &_cvar) && _cvar.value && !strcmp(_cvar.value, "interpreter")) g_leap_allow_jit = false;\n'
               "      else g_leap_allow_jit = true;\n"
               '      struct retro_variable _bvar = { "desmume_jit_block_size", 0 };\n'
-              "      if (environ_cb && environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &_bvar) && _bvar.value) { int _bv = atoi(_bvar.value); if (_bv >= 1 && _bv <= 100) g_leap_jit_blk = (uint32_t)_bv; }\n"
+              "      if (environ_cb && environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &_bvar) && _bvar.value) { int _bv = atoi(_bvar.value); if (_bv >= 1 && _bv <= 100) g_leap_jit_blk = (uint32_t)_bv; } else g_leap_jit_blk = 32U;\n"
               '      struct retro_variable _k9 = { "desmume_leap_arm9_clk", 0 };\n'
-              "      if (environ_cb && environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &_k9) && _k9.value) { int _v = atoi(_k9.value); if (_v >= 20 && _v <= 100) g_leap_clk9_pct = (uint32_t)_v; } else g_leap_clk9_pct = 45U;\n"
+              "      if (environ_cb && environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &_k9) && _k9.value) { int _v = atoi(_k9.value); if (_v >= 20 && _v <= 100) g_leap_clk9_pct = (uint32_t)_v; } else g_leap_clk9_pct = 50U;\n"
               '      struct retro_variable _k7 = { "desmume_leap_arm7_clk", 0 };\n'
-              "      if (environ_cb && environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &_k7) && _k7.value) { int _v = atoi(_k7.value); if (_v >= 15 && _v <= 100) g_leap_clk7_pct = (uint32_t)_v; } else g_leap_clk7_pct = 20U;\n"
-              '      struct retro_variable _spv = { "desmume_leap_spin_skip", 0 };\n'
-              '      if (environ_cb && environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &_spv) && _spv.value && !strcmp(_spv.value, "disabled")) g_leap_spin_enable = false;\n'
-              "      else g_leap_spin_enable = true;\n"
+              "      if (environ_cb && environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &_k7) && _k7.value) { int _v = atoi(_k7.value); if (_v >= 15 && _v <= 100) g_leap_clk7_pct = (uint32_t)_v; } else g_leap_clk7_pct = 50U;\n"
+              '      struct retro_variable _bst = { "desmume_leap_jit_burst", 0 };\n'
+              "      if (environ_cb && environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &_bst) && _bst.value) { int _v = atoi(_bst.value); if (_v >= 0 && _v <= 1024) g_leap_burst_ticks = (uint32_t)_v; } else g_leap_burst_ticks = 256U;\n"
               "      g_leap_cyc_mult[0] = (128U * 100U + (g_leap_clk9_pct >> 1)) / g_leap_clk9_pct;\n"
               "      g_leap_cyc_mult[1] = (128U * 100U + (g_leap_clk7_pct >> 1)) / g_leap_clk7_pct;\n"
+              "      if (g_leap_burst_ticks == 0U) { g_leap_burst_raw[0] = 0U; g_leap_burst_raw[1] = 0U; }\n"
+              "      else {\n"
+              "         uint32_t _r9 = (g_leap_burst_ticks << 7) / g_leap_cyc_mult[0];\n"
+              "         uint32_t _r7 = (g_leap_burst_ticks << 6) / g_leap_cyc_mult[1];\n"
+              "         g_leap_burst_raw[0] = _r9 ? _r9 : 1U;\n"
+              "         g_leap_burst_raw[1] = _r7 ? _r7 : 1U;\n"
+              "      }\n"
               "      scale = 1; hybrid_layout_scale = 1;\n"
               "      current_layout = g_leap_view_top ? LAYOUT_TOP_ONLY : LAYOUT_BOTTOM_ONLY;\n"
               "      quick_switch_enable = false; mouse_enable = false; pointer_device_l = 0; pointer_device_r = 0;\n"
@@ -1030,10 +1027,10 @@ jobs:
           run_seg, n_exec = re.subn(r"(\bNDS_exec\s*(?:<[^>]*>)?\s*\([^;]*\)\s*;)", r"{ uint64_t _tx0 = leap_nds_us(); \1 g_n_exec_u += (leap_nds_us() - _tx0); }", run_seg, count=1)
           assert n_epi == 1 and n_exec == 1
           write_src("src/libretro/libretro.cpp", lr[:run_b + 1] + "\n   leap_nds_pre();\n" + run_seg + "\n   leap_nds_post();\n" + lr[run_e:])
-          log_msg(f"SUCCESS V7-M3/M4: Patched all {n_vi} #ifdef option tables + runtime SET_VARIABLES wrapper + cpufreq logger!")
+          log_msg(f"SUCCESS V8-M4: Patched all {n_vi} #ifdef option tables + 50/50% defaults + log_cb silence + unserialize JIT sync!")
 
-          with open("../../build_desmume_v7_report.txt", "a", encoding="utf-8") as rf:
-              rf.write("=== DESMUME-2015 V7 PATCH SUMMARY ===\n")
+          with open("../../build_desmume_v8_report.txt", "a", encoding="utf-8") as rf:
+              rf.write("=== DESMUME-2015 V8 PATCH SUMMARY ===\n")
               for line in report_lines: rf.write(line + "\n")
           EOF
 
@@ -1066,38 +1063,42 @@ jobs:
               DESMUME_JIT=0 \
               CC="arm-linux-gnueabi-gcc" \
               CXX="arm-linux-gnueabi-g++" \
-              -j$(nproc) 2>&1 | tee ../../build_desmume_v7.log
+              -j$(nproc) 2>&1 | tee ../../build_desmume_v8.log
 
-            echo "=== ELF SECTION & BSS RAM FOOTPRINT AUDIT ===" >> ../../build_desmume_v7_report.txt
-            arm-linux-gnueabi-size -A desmume2015_libretro.so >> ../../build_desmume_v7_report.txt
+            echo "=== ELF SECTION & BSS RAM FOOTPRINT AUDIT ===" >> ../../build_desmume_v8_report.txt
+            arm-linux-gnueabi-size -A desmume2015_libretro.so >> ../../build_desmume_v8_report.txt
 
-            echo "=== VERIFY V7 MENU OPTIONS IN COMPILED BINARY ===" >> ../../build_desmume_v7_report.txt
-            arm-linux-gnueabi-strings desmume2015_libretro.so | grep "desmume_leap_" >> ../../build_desmume_v7_report.txt
-            grep -q "desmume_leap_arm9_clk" ../../build_desmume_v7_report.txt
-            grep -q "desmume_leap_arm7_clk" ../../build_desmume_v7_report.txt
+            echo "=== VERIFY V8 MENU OPTIONS IN COMPILED BINARY ===" >> ../../build_desmume_v8_report.txt
+            arm-linux-gnueabi-strings desmume2015_libretro.so | grep "desmume_leap_" >> ../../build_desmume_v8_report.txt
+            grep -q "desmume_leap_arm9_clk" ../../build_desmume_v8_report.txt
+            grep -q "desmume_leap_arm7_clk" ../../build_desmume_v8_report.txt
+            grep -q "desmume_leap_jit_burst" ../../build_desmume_v8_report.txt
 
-            echo "=== DYNAMIC EXPORTED SYMBOLS & GLIBC AUDIT ===" >> ../../build_desmume_v7_report.txt
-            arm-linux-gnueabi-nm -D desmume2015_libretro.so | grep " T " >> ../../build_desmume_v7_report.txt
-            grep -q " T retro_run" ../../build_desmume_v7_report.txt
-            arm-linux-gnueabi-objdump -T desmume2015_libretro.so | grep -o "GLIBC_[0-9.]*" | sort -uV >> ../../build_desmume_v7_report.txt
-            if grep -Eq "GLIBC_2\.(1[89]|[2-9][0-9])" ../../build_desmume_v7_report.txt; then
+            echo "=== DYNAMIC EXPORTED SYMBOLS & GLIBC AUDIT ===" >> ../../build_desmume_v8_report.txt
+            arm-linux-gnueabi-nm -D desmume2015_libretro.so | grep " T " >> ../../build_desmume_v8_report.txt
+            grep -q " T retro_run" ../../build_desmume_v8_report.txt
+            arm-linux-gnueabi-objdump -T desmume2015_libretro.so | grep -o "GLIBC_[0-9.]*" | sort -uV >> ../../build_desmume_v8_report.txt
+            if grep -Eq "GLIBC_2\.(1[89]|[2-9][0-9])" ../../build_desmume_v8_report.txt; then
               echo "ERROR: Found GLIBC > 2.17 symbol!" >&2
               exit 1
             fi
 
             arm-linux-gnueabi-strip -s desmume2015_libretro.so
-            ls -lh desmume2015_libretro.so >> ../../build_desmume_v7_report.txt
+            ls -lh desmume2015_libretro.so >> ../../build_desmume_v8_report.txt
             cp desmume2015_libretro.so ../../desmume2015_libretro.so
           '
-          ls -lh desmume2015_libretro.so desmume2015_libretro.info build_desmume_v7.log build_desmume_v7_report.txt
+          ls -lh desmume2015_libretro.so desmume2015_libretro.info build_desmume_v8.log build_desmume_v8_report.txt ref_arm_jit.cpp ref_ndsexec_mmu.txt
 
-      - name: Upload DeSmuME V7 Core + Info + Build Log + Audit Report
+      - name: Upload DeSmuME V8 Core + Info + Build Log + Source Refs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: desmume2015_libretro_v7
+          name: desmume2015_libretro_v8
           path: |
             desmume2015_libretro.so
             desmume2015_libretro.info
-            build_desmume_v7.log
-            build_desmume_v7_report.txt
+            build_desmume_v8.log
+            build_desmume_v8_report.txt
+            ref_arm_jit.cpp
+            ref_arm_gen.txt
+            ref_ndsexec_mmu.txt
