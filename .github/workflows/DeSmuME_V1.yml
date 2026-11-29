@@ -1073,14 +1073,14 @@ jobs:
 
             echo "=== VERIFY V7 MENU OPTIONS IN COMPILED BINARY ===" >> ../../build_desmume_v7_report.txt
             arm-linux-gnueabi-strings desmume2015_libretro.so | grep "desmume_leap_" >> ../../build_desmume_v7_report.txt
-            arm-linux-gnueabi-strings desmume2015_libretro.so | grep -q "desmume_leap_arm9_clk"
-            arm-linux-gnueabi-strings desmume2015_libretro.so | grep -q "desmume_leap_arm7_clk"
+            grep -q "desmume_leap_arm9_clk" ../../build_desmume_v7_report.txt
+            grep -q "desmume_leap_arm7_clk" ../../build_desmume_v7_report.txt
 
             echo "=== DYNAMIC EXPORTED SYMBOLS & GLIBC AUDIT ===" >> ../../build_desmume_v7_report.txt
             arm-linux-gnueabi-nm -D desmume2015_libretro.so | grep " T " >> ../../build_desmume_v7_report.txt
-            arm-linux-gnueabi-nm -D desmume2015_libretro.so | grep -q " T retro_run"
+            grep -q " T retro_run" ../../build_desmume_v7_report.txt
             arm-linux-gnueabi-objdump -T desmume2015_libretro.so | grep -o "GLIBC_[0-9.]*" | sort -uV >> ../../build_desmume_v7_report.txt
-            if arm-linux-gnueabi-objdump -T desmume2015_libretro.so | grep -Eq "GLIBC_2\.(1[89]|[2-9][0-9])"; then
+            if grep -Eq "GLIBC_2\.(1[89]|[2-9][0-9])" ../../build_desmume_v7_report.txt; then
               echo "ERROR: Found GLIBC > 2.17 symbol!" >&2
               exit 1
             fi
