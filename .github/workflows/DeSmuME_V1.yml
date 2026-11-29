@@ -1,4 +1,4 @@
-name: Build DeSmuME-2015 V8 (Multi-Block JIT Burst + Zero-Spin Overhead + 50/50% Symmetric + RA-Safe)
+name: Build DeSmuME-2015 V9 (Inline ARMv7 Fastmem + Native BX/BL/MUL/PUSH/POP/LDM/STM + Lazy APSR + JIT Burst)
 
 on:
   workflow_dispatch:
@@ -14,22 +14,818 @@ jobs:
     runs-on: ubuntu-24.04
 
     steps:
-      - name: Clone Current libretro/desmume2015 Master & Snapshot Reference Files
+      - name: Clone Current libretro/desmume2015 Master
         run: |
-          rm -rf desmume_src desmume2015_libretro.so desmume2015_libretro.info build_desmume_v8_report.txt build_desmume_v8.log ref_arm_jit.cpp ref_arm_gen.txt ref_ndsexec_mmu.txt
+          rm -rf desmume_src desmume2015_libretro.so desmume2015_libretro.info build_desmume_v9_report.txt build_desmume_v9.log
           git clone --depth 1 https://github.com/libretro/desmume2015.git desmume_src
           cd desmume_src
-          echo "=== UPSTREAM DESMUME2015 BASE COMMIT ===" > ../build_desmume_v8_report.txt
-          git log -1 --format="%H (%ci) %s" >> ../build_desmume_v8_report.txt
-          cp desmume/src/utils/arm_arm/arm_jit.cpp ../ref_arm_jit.cpp
-          head -n 2000 desmume/src/utils/arm_arm/arm_gen.h desmume/src/utils/arm_arm/arm_gen.cpp > ../ref_arm_gen.txt 2>/dev/null || true
-          { echo "=== NDSSystem.cpp TAIL (NDS_exec) ==="; tail -n 450 desmume/src/NDSSystem.cpp; echo "=== MMU.h TAIL (_MMU_read/write) ==="; tail -n 300 desmume/src/MMU.h; } > ../ref_ndsexec_mmu.txt
+          echo "=== UPSTREAM DESMUME2015 BASE COMMIT ===" > ../build_desmume_v9_report.txt
+          git log -1 --format="%H (%ci) %s" >> ../build_desmume_v9_report.txt
 
-      - name: Write Lean V8 Runtime Header & Apply V8 Source Patches
+      - name: Write Lean V9 Runtime Header & Apply V9 Source Patches
         run: |
           cd desmume_src/desmume
 
-          cat << 'CPP_EOF' > src/libretro/leap_v8_runtime.inc
+          cat << 'JIT_MEM_EOF' > src/utils/arm_arm/leap_v9_jit_mem.inc
+          // === LEAPSTER-GS V9 INLINE ARMV7 FASTMEM & LAZY APSR HELPERS ===
+
+          static void leap_emit_inline_mem(bool is_load, uint32_t size_idx, bool is_signed, reg_t val_or_dest, bool sp_hint)
+          {
+             static const char L_SLOW[] = "v9_mslow";
+             static const char L_DONE[] = "v9_mdone";
+             clobber_host_status();
+
+             if (block_procnum == 0 && sp_hint && size_idx == 2 && !is_signed)
+             {
+                // ARM9 SP-relative 32-bit fast-path -> MMU.ARM9_DTCM (16 KB)
+                block->load_constant(2, (uint32_t)(uintptr_t)&MMU.DTCMRegion);
+                block->ldr(1, 2);
+                block->eor(1, 0, alu2::reg(1));
+                block->tst(0, alu2::imm(3));
+                block->movs(1, alu2::reg_shift_imm(1, LSR, 14), EQ);
+                block->b(L_SLOW, NE);
+                block->insert_instruction(0x07ED3050u); // UBFX r3, r0, #0, #14
+                block->load_constant(2, (uint32_t)(uintptr_t)MMU.ARM9_DTCM);
+                if (is_load) block->ldr(val_or_dest, 2, mem2::reg(3));
+                else         block->str(val_or_dest, 2, mem2::reg(3));
+                block->b(L_DONE);
+             }
+             else if (block_procnum == 1 && sp_hint && size_idx == 2 && !is_signed)
+             {
+                // ARM7 SP-relative 32-bit fast-path -> MMU.ARM7_ERAM (0x03800000..0x03FFFFFF, 64 KB)
+                block->mov(3, alu2::reg_shift_imm(0, arm_gen::ROR, 23));
+                block->insert_instruction(0x07EA3053u); // UBFX r3, r3, #0, #11
+                block->cmp(3, alu2::imm(7));
+                block->b(L_SLOW, NE);
+                if (!is_load)
+                {
+                   block->insert_instruction(0x07E33650u); // UBFX r3, r0, #12, #4
+                   block->load_constant(2, (uint32_t)(uintptr_t)&g_leap_jit_wram4k);
+                   block->ldr(1, 2);
+                   block->mov(1, alu2::reg_shift_reg(1, LSR, 3));
+                   block->tst(1, alu2::imm(1));
+                   block->b(L_SLOW, NE);
+                }
+                block->insert_instruction(0x07EF3050u); // UBFX r3, r0, #0, #16
+                block->load_constant(2, (uint32_t)(uintptr_t)MMU.ARM7_ERAM);
+                if (is_load) block->ldr(val_or_dest, 2, mem2::reg(3));
+                else         block->str(val_or_dest, 2, mem2::reg(3));
+                block->b(L_DONE);
+             }
+             else
+             {
+                // General ARM9 / ARM7 MAIN_MEM (0x02xxxxxx) inline fast-path (alignment-checked)
+                if (size_idx == 2)
+                {
+                   block->mov(3, alu2::reg_shift_imm(0, arm_gen::ROR, 24));
+                   block->insert_instruction(0x07E93053u); // UBFX r3, r3, #0, #10
+                   block->cmp(3, alu2::imm(2));
+                }
+                else if (size_idx == 1)
+                {
+                   block->mov(3, alu2::reg_shift_imm(0, arm_gen::ROR, 24));
+                   block->insert_instruction(0x07E83053u); // UBFX r3, r3, #0, #9
+                   block->cmp(3, alu2::imm(2));
+                }
+                else
+                {
+                   block->mov(3, alu2::reg_shift_imm(0, LSR, 24));
+                   block->cmp(3, alu2::imm(2));
+                }
+                block->b(L_SLOW, NE);
+
+                if (block_procnum == 0)
+                {
+                   block->load_constant(2, (uint32_t)(uintptr_t)&MMU.DTCMRegion);
+                   block->ldr(1, 2);
+                   block->eor(1, 0, alu2::reg(1));
+                   block->movs(1, alu2::reg_shift_imm(1, LSR, 14));
+                   block->b(L_SLOW, EQ);
+                }
+
+                if (!is_load)
+                {
+                   block->insert_instruction(0x07E418D0u); // UBFX r1, r0, #17, #5
+                   block->insert_instruction(0x07E43650u); // UBFX r3, r0, #12, #5
+                   block->load_constant(2, (uint32_t)(uintptr_t)g_leap_jit_main4k);
+                   block->ldr(1, 2, mem2::reg_shift_imm(1, LSL, 2));
+                   block->mov(1, alu2::reg_shift_reg(1, LSR, 3));
+                   block->tst(1, alu2::imm(1));
+                   block->b(L_SLOW, NE);
+                }
+
+                block->insert_instruction(0x07F53050u); // UBFX r3, r0, #0, #22
+                block->load_constant(2, (uint32_t)(uintptr_t)MMU.MAIN_MEM);
+                if (size_idx == 2)
+                {
+                   if (is_load) block->ldr(val_or_dest, 2, mem2::reg(3));
+                   else         block->str(val_or_dest, 2, mem2::reg(3));
+                }
+                else if (size_idx == 1)
+                {
+                   if (is_load)
+                      block->insert_instruction((is_signed ? 0x019200F3u : 0x019200B3u) | ((uint32_t)val_or_dest << 12));
+                   else
+                      block->insert_instruction(0x018200B3u | ((uint32_t)val_or_dest << 12));
+                }
+                else
+                {
+                   if (is_load)
+                   {
+                      if (is_signed) block->insert_instruction(0x019200D3u | ((uint32_t)val_or_dest << 12));
+                      else           block->ldrb(val_or_dest, 2, mem2::reg(3));
+                   }
+                   else
+                   {
+                      block->strb(val_or_dest, 2, mem2::reg(3));
+                   }
+                }
+                block->b(L_DONE);
+             }
+
+             block->set_label(L_SLOW);
+             if (!is_load)
+             {
+                if (size_idx == 0)      block->uxtb(1, val_or_dest);
+                else if (size_idx == 1) block->uxth(1, val_or_dest);
+                else                    block->mov(1, alu2::reg(val_or_dest));
+             }
+             block->load_constant(2, mem_funcs[(size_idx << 2) + (is_load ? 0 : 2) + block_procnum]);
+             block->blx(2);
+             LEAP_RELOAD_RCPU_IF_NEEDED();
+             if (is_load)
+             {
+                if (is_signed)
+                {
+                   if (size_idx == 0) block->sxtb(val_or_dest, 0);
+                   else               block->sxth(val_or_dest, 0);
+                }
+                else
+                {
+                   if (size_idx == 0)      block->uxtb(val_or_dest, 0);
+                   else if (size_idx == 1) block->uxth(val_or_dest, 0);
+                   else                    block->mov(val_or_dest, alu2::reg(0));
+                }
+             }
+             block->set_label(L_DONE);
+             block->resolve_label(L_SLOW);
+             block->resolve_label(L_DONE);
+          }
+          JIT_MEM_EOF
+
+          cat << 'JIT_OPS_EOF' > src/utils/arm_arm/leap_v9_jit_ops.inc
+          // === LEAPSTER-GS V9 NATIVE ARM & THUMB OPCODE COMPILERS ===
+          #define LEAP_BM_SPEC(rlist, rn, w, u, p, thumb_pc, bytes) \
+             ((uint32_t)(rlist) | ((uint32_t)(rn) << 16) | ((uint32_t)(w) << 20) | \
+              ((uint32_t)(u) << 21) | ((uint32_t)(p) << 22) | ((uint32_t)(thumb_pc) << 23) | \
+              ((uint32_t)(bytes) << 24))
+
+          template<int PROCNUM>
+          static void leap_jit_stm(uint32_t spec)
+          {
+             const uint32_t rlist = spec & 0xFFFFu;
+             const uint32_t rn    = (spec >> 16) & 0xFu;
+             const uint32_t bytes = spec >> 24;
+             const uint32_t base  = ARMPROC.R[rn];
+
+             uint32_t start_addr, wb_addr;
+             if (spec & (1u << 21)) {
+                wb_addr    = base + bytes;
+                start_addr = (spec & (1u << 22)) ? (base + 4u) : base;
+             } else {
+                wb_addr    = base - bytes;
+                start_addr = (spec & (1u << 22)) ? wb_addr : (wb_addr + 4u);
+             }
+             if (spec & (1u << 20))
+                ARMPROC.R[rn] = wb_addr;
+
+             const uint32_t aligned  = start_addr & ~3u;
+             const uint32_t end_byte = aligned + bytes - 1u;
+             u32 *fast_p = NULL;
+
+             if (PROCNUM == 0 && ((aligned ^ MMU.DTCMRegion) & ~0x3FFFu) == 0u &&
+                 ((aligned & 0x3FFCu) + bytes <= 0x4000u)) {
+                fast_p = (u32 *)(MMU.ARM9_DTCM + (aligned & 0x3FFCu));
+             } else if ((aligned >> 24) == 2u && ((aligned & 0x003FFFFCu) + bytes <= 0x00400000u) &&
+                        (PROCNUM == 1 || (((aligned ^ MMU.DTCMRegion) & ~0x3FFFu) != 0u &&
+                                          ((end_byte ^ MMU.DTCMRegion) & ~0x3FFFu) != 0u)) &&
+                        !LEAP_JIT_HAS_MAIN(aligned) && !LEAP_JIT_HAS_MAIN(end_byte)) {
+                fast_p = (u32 *)(MMU.MAIN_MEM + (aligned & 0x003FFFFCu));
+             } else if (PROCNUM == 1 && (aligned >> 24) == 3u) {
+                const u32 b = aligned >> 20;
+                const u32 mask = MMU.MMU_MASK[1][b];
+                if (b == (end_byte >> 20) && ((aligned & mask & ~3u) + bytes <= (mask + 1u)) &&
+                    !LEAP_JIT_HAS_WRAM(aligned) && !LEAP_JIT_HAS_WRAM(end_byte)) {
+                   fast_p = (u32 *)(MMU.MMU_MEM[1][b] + (aligned & mask & ~3u));
+                }
+             }
+
+             uint32_t m = rlist;
+             if (__builtin_expect(fast_p != NULL, 1)) {
+                while (m) {
+                   const unsigned r = (unsigned)__builtin_ctz(m);
+                   m &= m - 1u;
+                   *fast_p++ = ARMPROC.R[r];
+                }
+             } else {
+                uint32_t cur = aligned;
+                while (m) {
+                   const unsigned r = (unsigned)__builtin_ctz(m);
+                   m &= m - 1u;
+                   _MMU_write32<PROCNUM>(cur, ARMPROC.R[r]);
+                   cur += 4u;
+                }
+             }
+          }
+
+          template<int PROCNUM>
+          static void leap_jit_ldm(uint32_t spec)
+          {
+             const uint32_t rlist = spec & 0xFFFFu;
+             const uint32_t rn    = (spec >> 16) & 0xFu;
+             const uint32_t bytes = spec >> 24;
+             const uint32_t base  = ARMPROC.R[rn];
+
+             uint32_t start_addr, wb_addr;
+             if (spec & (1u << 21)) {
+                wb_addr    = base + bytes;
+                start_addr = (spec & (1u << 22)) ? (base + 4u) : base;
+             } else {
+                wb_addr    = base - bytes;
+                start_addr = (spec & (1u << 22)) ? wb_addr : (wb_addr + 4u);
+             }
+             if (spec & (1u << 20))
+                ARMPROC.R[rn] = wb_addr;
+
+             const uint32_t aligned  = start_addr & ~3u;
+             const uint32_t end_byte = aligned + bytes - 1u;
+             const u32 *fast_p = NULL;
+
+             if (PROCNUM == 0 && ((aligned ^ MMU.DTCMRegion) & ~0x3FFFu) == 0u &&
+                 ((aligned & 0x3FFCu) + bytes <= 0x4000u)) {
+                fast_p = (const u32 *)(MMU.ARM9_DTCM + (aligned & 0x3FFCu));
+             } else if ((aligned >> 24) == 2u && ((aligned & 0x003FFFFCu) + bytes <= 0x00400000u) &&
+                        (PROCNUM == 1 || (((aligned ^ MMU.DTCMRegion) & ~0x3FFFu) != 0u &&
+                                          ((end_byte ^ MMU.DTCMRegion) & ~0x3FFFu) != 0u))) {
+                fast_p = (const u32 *)(MMU.MAIN_MEM + (aligned & 0x003FFFFCu));
+             } else if (PROCNUM == 1 && (aligned >> 24) == 3u) {
+                const u32 b = aligned >> 20;
+                const u32 mask = MMU.MMU_MASK[1][b];
+                if (b == (end_byte >> 20) && ((aligned & mask & ~3u) + bytes <= (mask + 1u))) {
+                   fast_p = (const u32 *)(MMU.MMU_MEM[1][b] + (aligned & mask & ~3u));
+                }
+             }
+
+             uint32_t m = rlist & 0x7FFFu;
+             uint32_t new_pc = 0;
+             if (__builtin_expect(fast_p != NULL, 1)) {
+                while (m) {
+                   const unsigned r = (unsigned)__builtin_ctz(m);
+                   m &= m - 1u;
+                   ARMPROC.R[r] = *fast_p++;
+                }
+                if (rlist & 0x8000u)
+                   new_pc = *fast_p;
+             } else {
+                uint32_t cur = aligned;
+                while (m) {
+                   const unsigned r = (unsigned)__builtin_ctz(m);
+                   m &= m - 1u;
+                   ARMPROC.R[r] = _MMU_read32<PROCNUM>(cur);
+                   cur += 4u;
+                }
+                if (rlist & 0x8000u)
+                   new_pc = _MMU_read32<PROCNUM>(cur);
+             }
+
+             if (rlist & 0x8000u) {
+                if (PROCNUM == 0) {
+                   if (new_pc & 1u) { ARMPROC.CPSR.bits.T = 1; ARMPROC.instruct_adr = new_pc & 0xFFFFFFFEu; }
+                   else             { ARMPROC.CPSR.bits.T = 0; ARMPROC.instruct_adr = new_pc & 0xFFFFFFFCu; }
+                } else {
+                   ARMPROC.instruct_adr = (spec & (1u << 23)) ? (new_pc & 0xFFFFFFFEu) : (new_pc & 0xFFFFFFFCu);
+                }
+             }
+          }
+
+          static const uintptr_t leap_bm_stm_fns[2] = { (uintptr_t)&leap_jit_stm<0>, (uintptr_t)&leap_jit_stm<1> };
+          static const uintptr_t leap_bm_ldm_fns[2] = { (uintptr_t)&leap_jit_ldm<0>, (uintptr_t)&leap_jit_ldm<1> };
+
+          static OP_RESULT ARM_OP_BX_BLX_FAST(uint32_t pc, uint32_t opcode)
+          {
+             static const char L_RUN[]  = "v9_bxrun";
+             static const char L_SKIP[] = "v9_bxskip";
+             const AG_COND cond = (AG_COND)bit(opcode, 28, 4);
+             const bool is_blx  = bit(opcode, 5);
+             const reg_t rm     = bit(opcode, 0, 4);
+
+             if (cond == EGG || rm == 15 || (is_blx && block_procnum == 1))
+                return OPR_INTERPRET;
+
+             if (cond != AL) {
+                ensure_status_loaded();
+                write_status(3);
+             }
+
+             int32_t regs[2] = { is_blx ? 14 : -1, (int32_t)rm };
+             regman->get(2, regs);
+
+             if (cond != AL) {
+                block->load_constant(0, pc + 4u);
+                block->str(0, RCPU, mem2::imm(offsetof(armcpu_t, instruct_adr)));
+                block->b(L_RUN, cond);
+                block->b(L_SKIP);
+                block->set_label(L_RUN);
+             }
+
+             block->mov(1, alu2::reg(regs[1]));
+             if (is_blx) {
+                block->load_constant(regs[0], pc + 4u);
+                regman->mark_dirty(regs[0]);
+             }
+             change_mode_reg(1, 2, 3);
+             block->bic(0, 1, alu2::imm(1));
+             block->eor(3, 3, alu2::imm(1));
+             block->bic(0, 0, alu2::reg_shift_imm(3, LSL, 1));
+             block->str(0, RCPU, mem2::imm(offsetof(armcpu_t, instruct_adr)));
+
+             if (cond != AL) {
+                block->set_label(L_SKIP);
+                block->resolve_label(L_RUN);
+                block->resolve_label(L_SKIP);
+             }
+             return OPR_RESULT(OPR_BRANCHED, 3);
+          }
+
+          static OP_RESULT ARM_OP_LDM_STM(uint32_t pc, uint32_t opcode)
+          {
+             static const char L_RUN[]  = "v9_bmrun";
+             static const char L_SKIP[] = "v9_bmskip";
+             const AG_COND cond   = (AG_COND)bit(opcode, 28, 4);
+             const bool pre_idx   = bit(opcode, 24);
+             const bool up_bit    = bit(opcode, 23);
+             const bool s_bit     = bit(opcode, 22);
+             const bool wb_bit    = bit(opcode, 21);
+             const bool load_bit  = bit(opcode, 20);
+             const uint32_t rn    = bit(opcode, 16, 4);
+             const uint32_t rlist = opcode & 0xFFFFu;
+
+             if (cond == EGG || s_bit || rlist == 0u || rn == 15u)
+                return OPR_INTERPRET;
+             if (!load_bit && (rlist & 0x8000u))
+                return OPR_INTERPRET;
+             if (wb_bit && (rlist & (1u << rn)))
+                return OPR_INTERPRET;
+
+             const uint32_t count   = (uint32_t)__builtin_popcount(rlist);
+             const bool loads_pc    = load_bit && ((rlist & 0x8000u) != 0u);
+             const uint32_t spec    = LEAP_BM_SPEC(rlist, rn, wb_bit ? 1u : 0u, up_bit ? 1u : 0u, pre_idx ? 1u : 0u, 0u, count * 4u);
+             const uint32_t fn_addr = (uint32_t)(load_bit ? leap_bm_ldm_fns[block_procnum] : leap_bm_stm_fns[block_procnum]);
+
+             if (cond != AL)
+                ensure_status_loaded();
+
+             regman->flush_all();
+             regman->reset();
+             write_status(3);
+
+             if (cond != AL) {
+                if (loads_pc) {
+                   block->load_constant(0, pc + 4u);
+                   block->str(0, RCPU, mem2::imm(offsetof(armcpu_t, instruct_adr)));
+                }
+                block->b(L_RUN, cond);
+                block->b(L_SKIP);
+                block->set_label(L_RUN);
+             }
+
+             block->load_constant(0, spec);
+             block->load_constant(2, fn_addr);
+             call(2);
+
+             if (cond != AL) {
+                block->set_label(L_SKIP);
+                block->resolve_label(L_RUN);
+                block->resolve_label(L_SKIP);
+             }
+
+             if (loads_pc)
+                return OPR_RESULT(OPR_BRANCHED, count + 4u);
+             return OPR_RESULT(OPR_CONTINUE, count + (load_bit ? 2u : 1u));
+          }
+
+          static OP_RESULT THUMB_OP_MUL_FAST(uint32_t pc, uint32_t opcode)
+          {
+             (void)pc;
+             const uint32_t rd = bit(opcode, 0, 3);
+             const uint32_t rs = bit(opcode, 3, 3);
+             int32_t regs[2] = { (int32_t)rd, (int32_t)rs };
+             regman->get(2, regs);
+             const reg_t nrd = regs[0];
+             const reg_t nrs = regs[1];
+             block->insert_instruction(0x00100090u | ((uint32_t)nrd << 16) | ((uint32_t)nrd << 8) | (uint32_t)nrs);
+             mark_status_dirty();
+             regman->mark_dirty(nrd);
+             return OPR_RESULT(OPR_CONTINUE, 2);
+          }
+
+          static OP_RESULT THUMB_OP_BL_LONG_FAST(uint32_t pc, uint32_t opcode)
+          {
+             const uint32_t op = bit(opcode, 11, 5);
+             uint32_t offset = bit(opcode, 0, 11);
+
+             if (op == 0x1D && (block_procnum == 1 || (opcode & 1u)))
+                return OPR_INTERPRET;
+
+             int32_t regs[1] = { (int32_t)(14 | ((op == 0x1E) ? 0x10 : 0)) };
+             regman->get(1, regs);
+             const reg_t lr = regs[0];
+
+             if (op == 0x1E) {
+                int32_t s_off = (int32_t)offset;
+                if (s_off & 0x400) s_off |= ~0x7FF;
+                block->load_constant(lr, (pc + 4u) + ((uint32_t)s_off << 12));
+                regman->mark_dirty(lr);
+                return OPR_RESULT(OPR_CONTINUE, 1);
+             }
+
+             block->load_constant(0, offset << 1);
+             block->add(0, lr, alu2::reg(0));
+             if (op == 0x1D) block->bic(0, alu2::imm(3));
+             else            block->bic(0, alu2::imm(1));
+             block->str(0, RCPU, mem2::imm(offsetof(armcpu_t, instruct_adr)));
+
+             block->load_constant(lr, (pc + 2u) | 1u);
+             regman->mark_dirty(lr);
+
+             if (op == 0x1D)
+                change_mode(false);
+
+             return OPR_RESULT(OPR_BRANCHED, (op == 0x1F) ? 3 : 4);
+          }
+
+          static OP_RESULT THUMB_OP_PUSH_FAST(uint32_t pc, uint32_t opcode)
+          {
+             (void)pc;
+             const uint32_t rlist = (opcode & 0xFFu) | (bit(opcode, 8) ? (1u << 14) : 0u);
+             if (!rlist) return OPR_INTERPRET;
+             const uint32_t count = (uint32_t)__builtin_popcount(rlist);
+             regman->flush_all();
+             regman->reset();
+             block->load_constant(0, LEAP_BM_SPEC(rlist, 13u, 1u, 0u, 1u, 1u, count * 4u));
+             block->load_constant(2, (uint32_t)leap_bm_stm_fns[block_procnum]);
+             call(2);
+             return OPR_RESULT(OPR_CONTINUE, count + 1u);
+          }
+
+          static OP_RESULT THUMB_OP_POP_FAST(uint32_t pc, uint32_t opcode)
+          {
+             (void)pc;
+             const bool pops_pc   = bit(opcode, 8);
+             const uint32_t rlist = (opcode & 0xFFu) | (pops_pc ? (1u << 15) : 0u);
+             if (!rlist) return OPR_INTERPRET;
+             const uint32_t count = (uint32_t)__builtin_popcount(rlist);
+             regman->flush_all();
+             regman->reset();
+             block->load_constant(0, LEAP_BM_SPEC(rlist, 13u, 1u, 1u, 0u, 1u, count * 4u));
+             block->load_constant(2, (uint32_t)leap_bm_ldm_fns[block_procnum]);
+             call(2);
+             if (pops_pc)
+                return OPR_RESULT(OPR_BRANCHED, count + 4u);
+             return OPR_RESULT(OPR_CONTINUE, count + 2u);
+          }
+
+          static OP_RESULT THUMB_OP_STMIA_FAST(uint32_t pc, uint32_t opcode)
+          {
+             (void)pc;
+             const uint32_t rlist = opcode & 0xFFu;
+             const uint32_t rb    = bit(opcode, 8, 3);
+             if (!rlist || (rlist & (1u << rb)))
+                return OPR_INTERPRET;
+             const uint32_t count = (uint32_t)__builtin_popcount(rlist);
+             regman->flush_all();
+             regman->reset();
+             block->load_constant(0, LEAP_BM_SPEC(rlist, rb, 1u, 1u, 0u, 1u, count * 4u));
+             block->load_constant(2, (uint32_t)leap_bm_stm_fns[block_procnum]);
+             call(2);
+             return OPR_RESULT(OPR_CONTINUE, count + 1u);
+          }
+
+          static OP_RESULT THUMB_OP_LDMIA_FAST(uint32_t pc, uint32_t opcode)
+          {
+             (void)pc;
+             const uint32_t rlist = opcode & 0xFFu;
+             const uint32_t rb    = bit(opcode, 8, 3);
+             if (!rlist) return OPR_INTERPRET;
+             const uint32_t count = (uint32_t)__builtin_popcount(rlist);
+             const uint32_t wb    = (rlist & (1u << rb)) ? 0u : 1u;
+             regman->flush_all();
+             regman->reset();
+             block->load_constant(0, LEAP_BM_SPEC(rlist, rb, wb, 1u, 0u, 1u, count * 4u));
+             block->load_constant(2, (uint32_t)leap_bm_ldm_fns[block_procnum]);
+             call(2);
+             return OPR_RESULT(OPR_CONTINUE, count + 2u);
+          }
+
+          static OP_RESULT ARM_OP_MEM_V9(uint32_t pc, const uint32_t opcode)
+          {
+             static const char L_RUN[]  = "a_mrun";
+             static const char L_SKIP[] = "a_mskip";
+             const AG_COND cond        = (AG_COND)bit(opcode, 28, 4);
+             const bool has_reg_offset = bit(opcode, 25);
+             const bool has_pre_index  = bit(opcode, 24);
+             const bool has_up_bit     = bit(opcode, 23);
+             const bool has_byte_bit   = bit(opcode, 22);
+             const bool has_write_back = bit(opcode, 21);
+             const bool has_load       = bit(opcode, 20);
+             const reg_t rn            = bit(opcode, 16, 4);
+             const reg_t rd            = bit(opcode, 12, 4);
+             const reg_t rm            = bit(opcode, 0, 4);
+
+             if (cond == EGG || rd == 0xF || (has_reg_offset && (rm == 0xF)))
+                return OPR_INTERPRET;
+             if (rn == rd && ((!has_pre_index) || has_write_back))
+                return OPR_INTERPRET;
+
+             if (rn == 0xF)
+             {
+                if (has_load && !has_reg_offset && has_pre_index && !has_write_back)
+                {
+                   const uint32_t imm12 = opcode & 0xFFFu;
+                   const uint32_t ea = has_up_bit ? ((pc + 8u) + imm12) : ((pc + 8u) - imm12);
+                   const uint8_t *host_ptr = NULL;
+                   if ((has_byte_bit || (ea & 3u) == 0u) && (ea >> 24) == 2u &&
+                       (block_procnum == 1 || ((ea ^ MMU.DTCMRegion) & ~0x3FFFu) != 0u))
+                      host_ptr = MMU.MAIN_MEM + (ea & (has_byte_bit ? 0x003FFFFFu : 0x003FFFFCu));
+                   else if ((has_byte_bit || (ea & 3u) == 0u) && block_procnum == 0 && ea < 0x02000000u)
+                      host_ptr = MMU.ARM9_ITCM + (ea & (has_byte_bit ? 0x7FFFu : 0x7FFCu));
+                   else if ((has_byte_bit || (ea & 3u) == 0u) && block_procnum == 1 && (ea >> 20) >= 0x38u && (ea >> 24) == 3u)
+                      host_ptr = MMU.ARM7_ERAM + (ea & (has_byte_bit ? 0xFFFFu : 0xFFFCu));
+
+                   if (host_ptr != NULL)
+                   {
+                      if (cond != AL) ensure_status_loaded();
+                      int32_t pr[1] = { (int32_t)(rd | ((cond == AL) ? 0x10 : 0)) };
+                      regman->get(1, pr);
+                      const reg_t dst = pr[0];
+                      block->load_constant(dst, (uint32_t)(uintptr_t)host_ptr, cond);
+                      if (has_byte_bit) block->ldrb(dst, dst, mem2::imm(0), MEM_NONE, cond);
+                      else              block->ldr(dst, dst, mem2::imm(0), MEM_NONE, cond);
+                      regman->mark_dirty(dst);
+                      return OPR_RESULT(OPR_CONTINUE, 2);
+                   }
+                }
+                return OPR_INTERPRET;
+             }
+
+             const bool uses_rrx = has_reg_offset && (bit(opcode, 5, 2) == 3u) && (bit(opcode, 7, 5) == 0u);
+             if (cond != AL || uses_rrx)
+                ensure_status_loaded();
+
+             const bool weak_rd = (cond == AL) && has_load && (rd != rn) && (!has_reg_offset || rd != rm);
+             int32_t regs[3] = { (int32_t)(rd | (weak_rd ? 0x10 : 0)), (int32_t)rn, has_reg_offset ? (int32_t)rm : -1 };
+             regman->get(3, regs);
+             const reg_t dest = regs[0];
+             const reg_t base = regs[1];
+             const reg_t offs = has_reg_offset ? regs[2] : 3;
+
+             if (cond != AL)
+             {
+                write_status(3);
+                block->b(L_RUN, cond);
+                block->b(L_SKIP);
+                block->set_label(L_RUN);
+             }
+
+             if (has_reg_offset)
+             {
+                const AG_ALU_SHIFT st = (AG_ALU_SHIFT)bit(opcode, 5, 2);
+                const uint32_t imm = bit(opcode, 7, 5);
+                if (has_up_bit) block->add(3, base, alu2::reg_shift_imm(offs, st, imm));
+                else            block->sub(3, base, alu2::reg_shift_imm(offs, st, imm));
+             }
+             else
+             {
+                const uint32_t imm12 = opcode & 0xFFFu;
+                if (imm12 <= 255u) {
+                   if (has_up_bit) block->add(3, base, alu2::imm((uint8_t)imm12));
+                   else            block->sub(3, base, alu2::imm((uint8_t)imm12));
+                } else {
+                   block->load_constant(3, imm12);
+                   if (has_up_bit) block->add(3, base, alu2::reg(3));
+                   else            block->sub(3, base, alu2::reg(3));
+                }
+             }
+
+             block->mov(0, alu2::reg(has_pre_index ? (reg_t)3 : base));
+             if ((!has_pre_index) || has_write_back)
+             {
+                block->mov(base, alu2::reg(3));
+                regman->mark_dirty(base);
+             }
+
+             leap_emit_inline_mem(has_load, has_byte_bit ? 0u : 2u, false, dest, (rn == 13 && !has_byte_bit));
+             if (has_load)
+                regman->mark_dirty(dest);
+
+             if (cond != AL)
+             {
+                block->set_label(L_SKIP);
+                block->resolve_label(L_RUN);
+                block->resolve_label(L_SKIP);
+             }
+             return OPR_RESULT(OPR_CONTINUE, 2);
+          }
+
+          static OP_RESULT ARM_OP_MEM_HALF_V9(uint32_t pc, uint32_t opcode)
+          {
+             (void)pc;
+             static const char L_RUN[]  = "a_hrun";
+             static const char L_SKIP[] = "a_hskip";
+             const AG_COND cond        = (AG_COND)bit(opcode, 28, 4);
+             const bool has_pre_index  = bit(opcode, 24);
+             const bool has_up_bit     = bit(opcode, 23);
+             const bool has_imm_offset = bit(opcode, 22);
+             const bool has_write_back = bit(opcode, 21);
+             const bool has_load       = bit(opcode, 20);
+             const uint32_t op         = bit(opcode, 5, 2);
+             const reg_t rn            = bit(opcode, 16, 4);
+             const reg_t rd            = bit(opcode, 12, 4);
+             const reg_t rm            = bit(opcode, 0, 4);
+
+             if (cond == EGG || rn == 0xF || rd == 0xF || (!has_imm_offset && (rm == 0xF)) || op == 0 || (!has_load && op != 1))
+                return OPR_INTERPRET;
+             if (rn == rd && ((!has_pre_index) || has_write_back))
+                return OPR_INTERPRET;
+
+             if (cond != AL)
+                ensure_status_loaded();
+
+             const bool weak_rd = (cond == AL) && has_load && (rd != rn) && (has_imm_offset || rd != rm);
+             int32_t regs[3] = { (int32_t)(rd | (weak_rd ? 0x10 : 0)), (int32_t)rn, (!has_imm_offset) ? (int32_t)rm : -1 };
+             regman->get(3, regs);
+             const reg_t dest = regs[0];
+             const reg_t base = regs[1];
+             const reg_t offs = (!has_imm_offset) ? regs[2] : 0;
+
+             if (cond != AL)
+             {
+                write_status(3);
+                block->b(L_RUN, cond);
+                block->b(L_SKIP);
+                block->set_label(L_RUN);
+             }
+
+             if (!has_imm_offset)
+             {
+                if (has_up_bit) block->add(3, base, alu2::reg(offs));
+                else            block->sub(3, base, alu2::reg(offs));
+             }
+             else
+             {
+                const uint8_t imm8 = (uint8_t)((opcode & 0xFu) | ((opcode >> 4) & 0xF0u));
+                if (has_up_bit) block->add(3, base, alu2::imm(imm8));
+                else            block->sub(3, base, alu2::imm(imm8));
+             }
+
+             block->mov(0, alu2::reg(has_pre_index ? (reg_t)3 : base));
+             if ((!has_pre_index) || has_write_back)
+             {
+                block->mov(base, alu2::reg(3));
+                regman->mark_dirty(base);
+             }
+
+             leap_emit_inline_mem(has_load, (op == 2) ? 0u : 1u, (op >= 2), dest, false);
+             if (has_load)
+                regman->mark_dirty(dest);
+
+             if (cond != AL)
+             {
+                block->set_label(L_SKIP);
+                block->resolve_label(L_RUN);
+                block->resolve_label(L_SKIP);
+             }
+             return OPR_RESULT(OPR_CONTINUE, 2);
+          }
+
+          static OP_RESULT THUMB_OP_MEMORY_V9(uint32_t pc, uint32_t opcode, bool LOAD, uint32_t SIZE, uint32_t EXTEND, bool REG_OFFSET)
+          {
+             (void)pc;
+             const uint32_t rd  = bit(opcode, 0, 3);
+             const uint32_t rb  = bit(opcode, 3, 3);
+             const uint32_t ro  = bit(opcode, 6, 3);
+             const uint32_t off = bit(opcode, 6, 5);
+
+             const bool weak_rd = LOAD && (rd != rb) && (!REG_OFFSET || rd != ro);
+             int32_t regs[3] = { (int32_t)(rd | (weak_rd ? 0x10 : 0)), (int32_t)rb, REG_OFFSET ? (int32_t)ro : -1 };
+             regman->get(3, regs);
+             const reg_t dest = regs[0];
+             const reg_t base = regs[1];
+
+             if (REG_OFFSET)
+                block->add(0, base, alu2::reg(regs[2]));
+             else
+                block->add(0, base, alu2::imm((uint8_t)(off << SIZE)));
+
+             leap_emit_inline_mem(LOAD, SIZE, EXTEND != 0, dest, false);
+             if (LOAD)
+                regman->mark_dirty(dest);
+             return OPR_RESULT(OPR_CONTINUE, 2);
+          }
+
+          static OP_RESULT THUMB_OP_LDR_PCREL_V9(uint32_t pc, uint32_t opcode)
+          {
+             const uint32_t offset = bit(opcode, 0, 8);
+             const reg_t rd = bit(opcode, 8, 3);
+             int32_t regs[1] = { (int32_t)(rd | 0x10) };
+             regman->get(1, regs);
+             const reg_t dest = regs[0];
+             const uint32_t ea = ((pc + 4u) & ~2u) + (offset << 2);
+
+             if ((ea >> 24) == 2u && (block_procnum == 1 || ((ea ^ MMU.DTCMRegion) & ~0x3FFFu) != 0u)) {
+                block->load_constant(dest, (uint32_t)(uintptr_t)(MMU.MAIN_MEM + (ea & 0x003FFFFCu)));
+                block->ldr(dest, dest);
+                regman->mark_dirty(dest);
+                return OPR_RESULT(OPR_CONTINUE, 2);
+             }
+             if (block_procnum == 0 && ea < 0x02000000u) {
+                block->load_constant(dest, (uint32_t)(uintptr_t)(MMU.ARM9_ITCM + (ea & 0x7FFCu)));
+                block->ldr(dest, dest);
+                regman->mark_dirty(dest);
+                return OPR_RESULT(OPR_CONTINUE, 2);
+             }
+             if (block_procnum == 1 && (ea >> 20) >= 0x38u && (ea >> 24) == 3u) {
+                block->load_constant(dest, (uint32_t)(uintptr_t)(MMU.ARM7_ERAM + (ea & 0xFFFCu)));
+                block->ldr(dest, dest);
+                regman->mark_dirty(dest);
+                return OPR_RESULT(OPR_CONTINUE, 2);
+             }
+
+             block->load_constant(0, ea);
+             block->load_constant(2, mem_funcs[8 + block_procnum]);
+             call(2);
+             block->mov(dest, alu2::reg(0));
+             regman->mark_dirty(dest);
+             return OPR_RESULT(OPR_CONTINUE, 3);
+          }
+
+          static OP_RESULT THUMB_OP_STR_SPREL_V9(uint32_t pc, uint32_t opcode)
+          {
+             (void)pc;
+             const uint32_t offset = bit(opcode, 0, 8);
+             const reg_t rd = bit(opcode, 8, 3);
+             int32_t regs[2] = { (int32_t)rd, 13 };
+             regman->get(2, regs);
+             block->add(0, regs[1], alu2::imm_rol(offset, 2));
+             leap_emit_inline_mem(false, 2u, false, regs[0], true);
+             return OPR_RESULT(OPR_CONTINUE, 2);
+          }
+
+          static OP_RESULT THUMB_OP_LDR_SPREL_V9(uint32_t pc, uint32_t opcode)
+          {
+             (void)pc;
+             const uint32_t offset = bit(opcode, 0, 8);
+             const reg_t rd = bit(opcode, 8, 3);
+             int32_t regs[2] = { (int32_t)(rd | 0x10), 13 };
+             regman->get(2, regs);
+             const reg_t dest = regs[0];
+             block->add(0, regs[1], alu2::imm_rol(offset, 2));
+             leap_emit_inline_mem(true, 2u, false, dest, true);
+             regman->mark_dirty(dest);
+             return OPR_RESULT(OPR_CONTINUE, 2);
+          }
+
+          static OP_RESULT THUMB_OP_BX_BLX_V9(uint32_t pc, uint32_t opcode)
+          {
+             const reg_t rm  = bit(opcode, 3, 4);
+             const bool link = bit(opcode, 7);
+
+             if (rm == 15 || (link && block_procnum == 1))
+                return OPR_INTERPRET;
+
+             int32_t regs[2] = { link ? 14 : -1, (int32_t)rm };
+             regman->get(2, regs);
+
+             // Copy target into r1 BEFORE updating LR so `BLX LR` (rm == 14) never clobbers its own target!
+             block->mov(1, alu2::reg(regs[1]));
+             if (link)
+             {
+                const reg_t lr = regs[0];
+                block->load_constant(lr, (pc + 2u) | 1u);
+                regman->mark_dirty(lr);
+             }
+
+             change_mode_reg(1, 2, 3);
+             block->bic(0, 1, alu2::imm(1));
+             block->eor(3, 3, alu2::imm(1));
+             block->bic(0, 0, alu2::reg_shift_imm(3, LSL, 1));
+             block->str(0, RCPU, mem2::imm(offsetof(armcpu_t, instruct_adr)));
+
+             return OPR_RESULT(OPR_BRANCHED, 3);
+          }
+          JIT_OPS_EOF
+
+          cat << 'CPP_EOF' > src/libretro/leap_v9_runtime.inc
           #include <stdio.h>
           #include <stdlib.h>
           #include <stdint.h>
@@ -57,11 +853,11 @@ jobs:
           extern "C" {
           bool g_leap_allow_jit = true;
           uint32_t g_leap_jit_blk = 32U;
-          uint32_t g_leap_clk9_pct = 50U;
-          uint32_t g_leap_clk7_pct = 50U;
-          uint32_t g_leap_cyc_mult[2] = { 256U, 256U };
+          uint32_t g_leap_clk9_pct = 100U;
+          uint32_t g_leap_clk7_pct = 100U;
+          uint32_t g_leap_cyc_mult[2] = { 128U, 128U };
           uint32_t g_leap_burst_ticks = 256U;
-          uint32_t g_leap_burst_raw[2] = { 128U, 64U };
+          uint32_t g_leap_burst_raw[2] = { 256U, 128U };
           uint32_t g_leap_tot_frames = 0U;
           uint8_t  g_leap_io_break = 0U;
           uint32_t g_n_burst_chains = 0U;
@@ -227,7 +1023,7 @@ jobs:
           static uint32_t g_n_sec = 0, g_n_fps = 0, g_n_vreal = 0, g_n_vskp = 0;
           static uint32_t g_n_gpu2d_u = 0, g_n_gpu3d_u = 0, g_n_spu_u = 0;
           static uint32_t g_n_jit_u = 0, g_n_jit_cnt = 0;
-          static uint32_t g_n_blt_u = 0, g_n_vcb_u = 0, g_n_blk_u = 0, g_n_in_aud_f = 0;
+          static uint32_t g_n_blt_u = 0, g_n_vcb_u = 0, g_n_in_aud_f = 0;
           static int g_leap_tch_x = -1, g_leap_tch_y = -1;
           static uint32_t g_n_tch_frames = 0;
 
@@ -251,9 +1047,9 @@ jobs:
                 if (!already) {
                    size_t o = 0;
                    g_leap_merged_vars[o].key = "desmume_leap_arm9_clk";
-                   g_leap_merged_vars[o++].value = "LeapsterGS ARM9 Clock %; 50|55|45|40|35|65|75|100";
+                   g_leap_merged_vars[o++].value = "LeapsterGS ARM9 Clock %; 100|75|65|55|50|45|40|35";
                    g_leap_merged_vars[o].key = "desmume_leap_arm7_clk";
-                   g_leap_merged_vars[o++].value = "LeapsterGS ARM7 Clock %; 50|55|45|40|35|30|25|75|100";
+                   g_leap_merged_vars[o++].value = "LeapsterGS ARM7 Clock %; 100|75|55|50|45|40|35|30|25";
                    g_leap_merged_vars[o].key = "desmume_leap_jit_burst";
                    g_leap_merged_vars[o++].value = "LeapsterGS JIT Burst Ticks; 256|128|384|512|64|0";
                    for (size_t k = 0; in_v[k].key != NULL && o < 63; ++k)
@@ -308,7 +1104,7 @@ jobs:
              if (!g_ntfp) {
                 g_ntfp = fopen("/tmp/nds_telemetry.log", "w");
                 if (g_ntfp) {
-                   fprintf(g_ntfp, "=== DeSmuME-2015 LeapsterGS V8 (Multi-Block JIT Burst + Zero-Spin Overhead + 50/50%% + RA-Safe) ===\n");
+                   fprintf(g_ntfp, "=== DeSmuME-2015 LeapsterGS V9 (Inline ARMv7 Fastmem + Native BX/BL/MUL/PUSH/POP/LDM/STM + Lazy APSR + Burst) ===\n");
                    fprintf(g_ntfp, "sec | wall | emu_ms | fps | r/skp | jit/blk@9/7:bst | view_eng | cpu_ms | jcmp(b)   | gpu2d | spu_ms | chain  | vcb_ms | aud_ms | touch\n");
                    fflush(g_ntfp);
                 }
@@ -348,7 +1144,6 @@ jobs:
              g_n_in_aud_f += in_f;
              const uint32_t step_fp = 69530U;
              uint32_t in_pos = s_rs_pos, idx = in_pos >> 16;
-             uint64_t blk_tot = 0;
              while (idx < in_f) {
                 uint32_t out_f = 0;
                 while (idx < in_f && out_f < 1020U) {
@@ -360,16 +1155,11 @@ jobs:
                    g_rs_out[out_f * 2U + 1U] = (int16_t)(r0 + (((r1 - r0) * (int)frac) >> 16));
                    out_f++; in_pos += step_fp; idx = in_pos >> 16;
                 }
-                if (out_f > 0U) {
-                   uint64_t t0 = leap_nds_us();
-                   g_leap_orig_aud(g_rs_out, out_f);
-                   blk_tot += (leap_nds_us() - t0);
-                }
+                if (out_f > 0U) g_leap_orig_aud(g_rs_out, out_f);
              }
              s_rs_prev_l = (int)data[(in_f - 1U) * 2U];
              s_rs_prev_r = (int)data[(in_f - 1U) * 2U + 1U];
              s_rs_pos = in_pos - (in_f << 16);
-             g_n_blk_u += (uint32_t)blk_tot;
              return frames;
           }
 
@@ -436,7 +1226,7 @@ jobs:
                 g_n_win_u = u; g_n_emu_u = g_n_exec_u = 0;
                 g_n_fps = g_n_vreal = g_n_vskp = 0;
                 g_n_gpu2d_u = g_n_gpu3d_u = g_n_spu_u = g_n_jit_u = g_n_jit_cnt = g_n_burst_chains = 0;
-                g_n_blt_u = g_n_vcb_u = g_n_blk_u = g_n_in_aud_f = g_n_tch_frames = 0;
+                g_n_blt_u = g_n_vcb_u = g_n_in_aud_f = g_n_tch_frames = 0;
              }
           }
           CPP_EOF
@@ -552,18 +1342,134 @@ jobs:
               "        g_leap_jit_main4k[_p0 >> 5] |= (1U << (_p0 & 31U));\n"
               "        g_leap_jit_main4k[_p1 >> 5] |= (1U << (_p1 & 31U));\n"
               "     } else if (_top == 3U) {\n"
-              "        uint32_t _w0 = (_adr >> 12) & 7U, _w1 = (_w0 + 1U) & 7U;\n"
+              "        uint32_t _w0 = (_adr >> 12) & 15U, _w1 = (_w0 + 1U) & 15U;\n"
               "        g_leap_jit_wram4k |= (1U << _w0) | (1U << _w1);\n"
               "     } }\n"
           )
-          write_src("src/utils/arm_arm/arm_jit.cpp", jit_prof_hdr + aj_cpp[:ajc_b + 1] + ajc_inj + aj_cpp[ajc_b + 1:])
+          aj_v9 = jit_prof_hdr + aj_cpp[:ajc_b + 1] + ajc_inj + aj_cpp[ajc_b + 1:]
 
           if os.path.exists("src/utils/arm_arm/arm_gen.cpp"):
               ag_cpp = read_src("src/utils/arm_arm/arm_gen.cpp")
+              ag_cpp = re.sub(r'\bprintf\s*\(\s*"\\n\\ncode_pool icount:[^;]*;', '(void)0;', ag_cpp)
               m_cp = re.search(r"\bcode_pool\s*::\s*code_pool\b", ag_cpp)
               if m_cp:
                   write_src("src/utils/arm_arm/arm_gen.cpp", ag_cpp[:m_cp.start()] + "\n#if defined(__linux__) && defined(__arm__)\n#undef __clear_cache\n#define __clear_cache(start, end) __builtin___clear_cache((char *)(start), (char *)(end))\n#endif\n\n" + ag_cpp[m_cp.start():])
-          log_msg(f"SUCCESS V8-M1: JIT_MEM[2][0x40000] + physical-page JIT code bitmaps active (MAIN_MEM shrink={n_jmm})!")
+          log_msg(f"SUCCESS V9-M1: JIT_MEM[2][0x40000] + physical-page JIT code bitmaps active (MAIN_MEM shrink={n_jmm})!")
+
+          # === V9 OVERHAUL OF src/utils/arm_arm/arm_jit.cpp ===
+          rm_h_txt = read_src("src/utils/arm_arm/reg_manager.h") if os.path.exists("src/utils/arm_arm/reg_manager.h") else ""
+          rm_clean = re.sub(r"//.*?$|/\*.*?\*/", "", rm_h_txt, flags=re.M | re.S)
+          can_pin_r9 = (rm_h_txt != "") and (not re.search(r"(?<![0-9A-Za-z_])9(?![0-9A-Za-z_])", rm_clean))
+
+          aj_v9, n_ic = re.subn(r"\bINSTRUCTION_COUNT\s*=\s*0xC0000\b", "INSTRUCTION_COUNT = 0x100000", aj_v9, count=1)
+          aj_v9, n_ir = re.subn(r"block->instructions_remaining\(\)\s*<\s*1000\b", "block->instructions_remaining() < 4096", aj_v9, count=1)
+          aj_v9, n_cmr = re.subn(r"block->bic\(\s*scratch\s*,\s*alu2::imm\(\s*scratch2\s*<<\s*5\s*\)\s*\)\s*;", "block->bic(scratch, alu2::imm(1 << 5));", aj_v9, count=1)
+          aj_v9, n_cm1 = re.subn(r"(static\s+void\s+change_mode\s*\(\s*bool\s+thumb\s*\)\s*\{)", r"\1\n   write_status(3);", aj_v9, count=1)
+          aj_v9, n_cm2 = re.subn(r"(static\s+void\s+change_mode_reg\s*\([^)]*\)\s*\{)", r"\1\n   write_status(3);", aj_v9, count=1)
+          aj_v9 = re.sub(r'\bprintf\s*\(\s*"(?:CPU mode:|JIT: max block size)[^;]*;', '(void)0;', aj_v9)
+          assert n_ic == 1 and n_ir == 1 and n_cmr == 1 and n_cm1 == 1 and n_cm2 == 1
+
+          if can_pin_r9:
+              aj_v9, n_rcpu = re.subn(r"\bconst\s+reg_t\s+RCPU\s*=\s*12\s*;", "const reg_t RCPU = 9;", aj_v9, count=1)
+              aj_v9, n_psh  = re.subn(r"block->push\(\s*0x4DF0\s*\)\s*;", "block->push(0x4FF8);", aj_v9, count=1)
+              aj_v9, n_pop  = re.subn(r"block->pop\(\s*0x8DF0\s*\)\s*;", "block->pop(0x8FF8);", aj_v9, count=1)
+              assert n_rcpu == 1 and n_psh == 1 and n_pop == 1
+              rcpu_macro = "#define LEAP_RELOAD_RCPU_IF_NEEDED() do {} while(0)\n"
+          else:
+              rcpu_macro = "#define LEAP_RELOAD_RCPU_IF_NEEDED() do { const unsigned PROCNUM = block_procnum; block->load_constant(RCPU, (uint32_t)(uintptr_t)&ARMPROC); } while(0)\n"
+
+          new_call_cpp = (
+              rcpu_macro +
+              "static bool host_flags_valid = false;\n"
+              "static inline void ensure_status_loaded(void) { if (!host_flags_valid) { load_status(3); host_flags_valid = true; } }\n"
+              "static inline void clobber_host_status(void) { write_status(3); host_flags_valid = false; }\n"
+              "static void call(reg_t reg) { clobber_host_status(); block->blx(reg); LEAP_RELOAD_RCPU_IF_NEEDED(); }"
+          )
+          aj_v9, n_call = re.subn(r"static\s+void\s+call\s*\(\s*reg_t\s+reg\s*\)\s*\{[^}]*\}", new_call_cpp, aj_v9, count=1, flags=re.S)
+          assert n_call == 1
+
+          m_mf = re.search(r"static\s+const\s+uint32_t\s+mem_funcs\s*\[\s*12\s*\]\s*=\s*\{[^}]*\}\s*;", aj_v9, re.S)
+          assert m_mf is not None
+          aj_v9 = aj_v9[:m_mf.end()] + '\n#include "leap_v9_jit_mem.inc"\n#include "leap_v9_jit_ops.inc"\n' + aj_v9[m_mf.end():]
+
+          for fn_name, v9_call in [
+              ("ARM_OP_MEM", "return ARM_OP_MEM_V9(pc, opcode);"),
+              ("ARM_OP_MEM_HALF", "return ARM_OP_MEM_HALF_V9(pc, opcode);"),
+              ("THUMB_OP_MEMORY_DELEGATE", "return THUMB_OP_MEMORY_V9(pc, opcode, LOAD, SIZE, EXTEND, REG_OFFSET);"),
+              ("THUMB_OP_LDR_PCREL", "return THUMB_OP_LDR_PCREL_V9(pc, opcode);"),
+              ("THUMB_OP_STR_SPREL", "return THUMB_OP_STR_SPREL_V9(pc, opcode);"),
+              ("THUMB_OP_LDR_SPREL", "return THUMB_OP_LDR_SPREL_V9(pc, opcode);"),
+              ("THUMB_OP_BX_BLX_THUMB", "return THUMB_OP_BX_BLX_V9(pc, opcode);"),
+          ]:
+              m_fn = re.search(rf"static\s+OP_RESULT\s+{fn_name}\s*\([^)]*\)\s*\{{", aj_v9)
+              assert m_fn is not None, f"Missing {fn_name}"
+              fb = aj_v9.index("{", m_fn.start())
+              fe = find_matching_brace(aj_v9, fb)
+              aj_v9 = aj_v9[:fb + 1] + " " + v9_call + " " + aj_v9[fe:]
+
+          m_abbl = re.search(r"static\s+OP_RESULT\s+ARM_OP_B_BL\s*\(\s*uint32_t\s+pc\s*,\s*uint32_t\s+opcode\s*\)\s*\{", aj_v9)
+          assert m_abbl is not None
+          abbl_b = aj_v9.index("{", m_abbl.start())
+          aj_v9 = aj_v9[:abbl_b + 1] + "\n   if (bit(opcode, 28, 4) < AL) ensure_status_loaded();\n" + aj_v9[abbl_b + 1:]
+
+          aj_v9, n_bx1 = re.subn(r"^#define\s+ARM_OP_BX\s+0\b", "#define ARM_OP_BX ARM_OP_BX_BLX_FAST", aj_v9, count=1, flags=re.M)
+          aj_v9, n_bx2 = re.subn(r"^#define\s+ARM_OP_BLX_REG\s+0\b", "#define ARM_OP_BLX_REG ARM_OP_BX_BLX_FAST", aj_v9, count=1, flags=re.M)
+          assert n_bx1 == 1 and n_bx2 == 1
+
+          n_arm_bm = 0
+          for bm_name in [
+              "ARM_OP_STMDA", "ARM_OP_LDMDA", "ARM_OP_STMDA_W", "ARM_OP_LDMDA_W",
+              "ARM_OP_STMIA", "ARM_OP_LDMIA", "ARM_OP_STMIA_W", "ARM_OP_LDMIA_W",
+              "ARM_OP_STMDB", "ARM_OP_LDMDB", "ARM_OP_STMDB_W", "ARM_OP_LDMDB_W",
+              "ARM_OP_STMIB", "ARM_OP_LDMIB", "ARM_OP_STMIB_W", "ARM_OP_LDMIB_W",
+          ]:
+              aj_v9, c_bm = re.subn(rf"^#define\s+{bm_name}\s+0\b", f"#define {bm_name} ARM_OP_LDM_STM", aj_v9, count=1, flags=re.M)
+              n_arm_bm += c_bm
+          assert n_arm_bm == 16
+
+          for old_m, new_m in [
+              (r"^#define\s+THUMB_OP_BL_LONG\s+0\b", "#define THUMB_OP_BL_LONG THUMB_OP_BL_LONG_FAST"),
+              (r"^#define\s+THUMB_OP_MUL_REG\s+THUMB_OP_INTERPRET\b", "#define THUMB_OP_MUL_REG THUMB_OP_MUL_FAST"),
+              (r"^#define\s+THUMB_OP_PUSH\s+THUMB_OP_INTERPRET\b", "#define THUMB_OP_PUSH THUMB_OP_PUSH_FAST"),
+              (r"^#define\s+THUMB_OP_PUSH_LR\s+THUMB_OP_INTERPRET\b", "#define THUMB_OP_PUSH_LR THUMB_OP_PUSH_FAST"),
+              (r"^#define\s+THUMB_OP_POP\s+THUMB_OP_INTERPRET\b", "#define THUMB_OP_POP THUMB_OP_POP_FAST"),
+              (r"^#define\s+THUMB_OP_POP_PC\s+THUMB_OP_INTERPRET\b", "#define THUMB_OP_POP_PC THUMB_OP_POP_FAST"),
+              (r"^#define\s+THUMB_OP_STMIA_THUMB\s+THUMB_OP_INTERPRET\b", "#define THUMB_OP_STMIA_THUMB THUMB_OP_STMIA_FAST"),
+              (r"^#define\s+THUMB_OP_LDMIA_THUMB\s+THUMB_OP_INTERPRET\b", "#define THUMB_OP_LDMIA_THUMB THUMB_OP_LDMIA_FAST"),
+          ]:
+              aj_v9, c_tm = re.subn(old_m, new_m, aj_v9, count=1, flags=re.M)
+              assert c_tm == 1, f"Failed {old_m}"
+
+          flag_free_fn = (
+              "static inline bool leap_is_flag_free_compiler(ArmOpCompiler c) {\n"
+              "   if (!c) return false;\n"
+              "   return c == ARM_OP_MEM || c == ARM_OP_MEM_HALF || c == ARM_OP_LDM_STM ||\n"
+              "          c == ARM_OP_B_BL || c == ARM_OP_BX_BLX_FAST ||\n"
+              "          c == THUMB_OP_LDR_PCREL || c == THUMB_OP_STR_SPREL || c == THUMB_OP_LDR_SPREL ||\n"
+              "          c == THUMB_OP_ADJUST_SP || c == THUMB_OP_ADD_2PC || c == THUMB_OP_ADD_2SP ||\n"
+              "          c == THUMB_OP_B_UNCOND || c == THUMB_OP_BX_BLX_THUMB || c == THUMB_OP_BL_LONG_FAST ||\n"
+              "          c == THUMB_OP_PUSH_FAST || c == THUMB_OP_POP_FAST ||\n"
+              "          c == THUMB_OP_STMIA_FAST || c == THUMB_OP_LDMIA_FAST ||\n"
+              "          c == (THUMB_OP_MEMORY<true,0,0,true>)  || c == (THUMB_OP_MEMORY<true,1,0,true>)  || c == (THUMB_OP_MEMORY<true,2,0,true>)  ||\n"
+              "          c == (THUMB_OP_MEMORY<false,0,0,true>) || c == (THUMB_OP_MEMORY<false,1,0,true>) || c == (THUMB_OP_MEMORY<false,2,0,true>) ||\n"
+              "          c == (THUMB_OP_MEMORY<true,0,0,false>) || c == (THUMB_OP_MEMORY<true,1,0,false>) || c == (THUMB_OP_MEMORY<true,2,0,false>) ||\n"
+              "          c == (THUMB_OP_MEMORY<false,0,0,false>)|| c == (THUMB_OP_MEMORY<false,1,0,false>)|| c == (THUMB_OP_MEMORY<false,2,0,false>)||\n"
+              "          c == (THUMB_OP_MEMORY<true,0,1,true>)  || c == (THUMB_OP_MEMORY<true,1,1,true>);\n"
+              "}\n"
+          )
+          m_cbb = re.search(r"template\s*<\s*int\s+PROCNUM\s*>\s*static\s+ArmOpCompiled\s+compile_basicblock\s*\(\s*\)", aj_v9)
+          assert m_cbb is not None
+          aj_v9 = aj_v9[:m_cbb.start()] + flag_free_fn + aj_v9[m_cbb.start():]
+          head_p, tail_p = aj_v9.split("compile_basicblock", 1)
+          tail_p, n_ls0 = re.subn(r"\bload_status\(\s*3\s*\)\s*;", "emu_status_dirty = false; host_flags_valid = false;", tail_p, count=1)
+          tail_p, n_esl = re.subn(
+              r"(int\s+result\s*=\s*compiler\s*\?\s*compiler\(\s*pc\s*,\s*opcode\s*\)\s*:\s*OPR_INTERPRET\s*;)",
+              r"if (compiler && !leap_is_flag_free_compiler(compiler)) ensure_status_loaded();\n      \1",
+              tail_p, count=1
+          )
+          assert n_ls0 == 1 and n_esl == 1
+          write_src("src/utils/arm_arm/arm_jit.cpp", head_p + "compile_basicblock" + tail_p)
+          log_msg(f"SUCCESS V9-JIT: Inline ARMv7 fastmem + native BX/BLX/BL/MUL/PUSH/POP/LDM/STM + lazy APSR active (r9_pin={can_pin_r9})!")
 
           # 3. Direct RAM Fast-Paths + Zero-Overhead D-Cache Write Guard + I/O Burst Break in MMU.h & MMU.cpp
           g3d_h, n_pl = re.subn(r"^#\s*define\s+POLYLIST_SIZE\s+\d+", "#define POLYLIST_SIZE 2560", read_src("src/gfx3d.h"), count=1, flags=re.M)
@@ -576,11 +1482,11 @@ jobs:
           if not re.search(r"MAIN_MEM\s*\+\s*0x0*[89A-Fa-f][0-9A-Fa-f]{5}", mmu_cpp):
               mmu_h, n_mmu_sh = re.subn(r"\b(u8|uint8_t)\s+MAIN_MEM\s*\[\s*16\s*\*\s*1024\s*\*\s*1024\s*\]", r"\1 MAIN_MEM[8*1024*1024]", mmu_h, count=1)
 
-          mmu_v8_decl = (
+          mmu_v9_decl = (
               "#include <stdint.h>\n"
               'extern "C" { extern uint8_t g_leap_io_break; extern uint32_t g_leap_jit_main4k[32]; extern uint32_t g_leap_jit_wram4k; }\n'
               "#define LEAP_JIT_HAS_MAIN(a) ((g_leap_jit_main4k[(((u32)(a) >> 12) & 0x3FFu) >> 5] >> ((((u32)(a) >> 12) & 31U))) & 1U)\n"
-              "#define LEAP_JIT_HAS_WRAM(a) ((g_leap_jit_wram4k >> (((u32)(a) >> 12) & 7U)) & 1U)\n"
+              "#define LEAP_JIT_HAS_WRAM(a) ((g_leap_jit_wram4k >> (((u32)(a) >> 12) & 15U)) & 1U)\n"
           )
           # Guard inline JIT.MAIN_MEM invalidations in MMU.h (NO global write flag on inline RAM stores!)
           mmu_h, n_jkb = re.subn(
@@ -588,7 +1494,7 @@ jobs:
               r"if (LEAP_JIT_HAS_MAIN(\2)) { \1 }",
               mmu_h
           )
-          mmu_h, n_mhd = re.subn(r'(#\s*include\s+"mem\.h"\s*\n)', r"\1" + mmu_v8_decl, mmu_h, count=1)
+          mmu_h, n_mhd = re.subn(r'(#\s*include\s+"mem\.h"\s*\n)', r"\1" + mmu_v9_decl, mmu_h, count=1)
           assert n_mhd == 1
           write_src("src/MMU.h", mmu_h)
 
@@ -656,11 +1562,11 @@ jobs:
           mmut, n_eat = re.subn(r"^#\s*define\s+ENABLE_ADVANCED_TIMING\b", "// #define ENABLE_ADVANCED_TIMING", read_src("src/MMU_timing.h"), count=1, flags=re.M)
           assert n_eat == 1
           write_src("src/MMU_timing.h", mmut)
-          log_msg(f"SUCCESS V8-M2: Zero-spin MMU Fast-Paths + 0x04xxxxxx I/O burst-break injected (r={n_mr}, w={n_mw}, jg_h={n_jkb}, sh={n_mmu_sh})!")
+          log_msg(f"SUCCESS V9-M2: Zero-spin MMU Fast-Paths + 0x04xxxxxx I/O burst-break injected (r={n_mr}, w={n_mw}, jg_h={n_jkb}, sh={n_mmu_sh})!")
 
-          # 4. V8 Multi-Block JIT Burst Loop in src/armcpu.cpp (cuts 65,000 NDS_exec exits/frame, breaks on I/O, IRQ, or waitIRQ)
+          # 4. V9 Multi-Block JIT Burst Loop in src/armcpu.cpp (cuts 65,000 NDS_exec exits/frame, breaks on I/O, IRQ, or waitIRQ)
           acpu = read_src("src/armcpu.cpp")
-          acpu_v8_hdr = (
+          acpu_v9_hdr = (
               '#include "MMU.h"\n'
               'extern "C" {\n'
               "extern uint32_t g_leap_cyc_mult[2];\n"
@@ -716,7 +1622,7 @@ jobs:
               "\treturn leap_scale_only<PROCNUM>(armcpu_exec<PROCNUM>());\n"
               "}"
           )
-          write_src("src/armcpu.cpp", "#include <stdint.h>\n" + acpu[:m_jexec.start()] + acpu_v8_hdr + acpu[m_jexec.start():je_b] + new_jexec + acpu[je_e + 1:])
+          write_src("src/armcpu.cpp", "#include <stdint.h>\n" + acpu[:m_jexec.start()] + acpu_v9_hdr + acpu[m_jexec.start():je_b] + new_jexec + acpu[je_e + 1:])
 
           if os.path.exists("src/wifi.cpp"):
               wf = read_src("src/wifi.cpp")
@@ -746,7 +1652,7 @@ jobs:
           m_obj = re.search(r"^OBJOUT\s*=\s*-o\b", mk, flags=re.M)
           assert m_obj is not None
           write_src("Makefile.libretro", mk[:m_obj.start()] + opt_inj + mk[m_obj.start():])
-          log_msg("SUCCESS V8-M3: Multi-block JIT burst loop in armcpu.cpp + Makefile.libretro patched!")
+          log_msg("SUCCESS V9-M3: Multi-block JIT burst loop in armcpu.cpp + Makefile.libretro patched!")
 
           # 5. Patch NDSSystem.cpp (Zero-Copy mmap ROM + Zero-Wipe Lockstep Scanline Gate), gfx3d.cpp, SPU.cpp
           nds_h = read_src("src/NDSSystem.h")
@@ -863,7 +1769,7 @@ jobs:
           write_src("src/gfx3d.cpp", g3d_hdr + g3d[:vbe_b + 1] + vbe_inj + g3d[vbe_b + 1:])
 
           spu_cpp = read_src("src/SPU.cpp")
-          spu_cpp, _ = re.subn(r"^(\s*#\s*undef\s+FORCEINLINE\s*\n\s*#\s*define\s+FORCEINLINE\s*)$", "/* V8: keep FORCEINLINE */", spu_cpp, count=1, flags=re.M)
+          spu_cpp, _ = re.subn(r"^(\s*#\s*undef\s+FORCEINLINE\s*\n\s*#\s*define\s+FORCEINLINE\s*)$", "/* V9: keep FORCEINLINE */", spu_cpp, count=1, flags=re.M)
           spu_cpp, _ = re.subn(r"static\s+inline\s+s16\s+read16\s*\(\s*u32\s+addr\s*\)\s*\{[^}]*\}", "static FORCEINLINE s16 read16(u32 addr) { if (__builtin_expect((addr >> 24) == 2u, 1)) return *(const s16 *)(MMU.MAIN_MEM + (addr & 0x003FFFFEu)); return (s16)_MMU_read16<ARMCPU_ARM7,MMU_AT_DEBUG>(addr); }", spu_cpp, count=1)
           spu_cpp, _ = re.subn(r"static\s+inline\s+u8\s+read08\s*\(\s*u32\s+addr\s*\)\s*\{[^}]*\}", "static FORCEINLINE u8 read08(u32 addr) { if (__builtin_expect((addr >> 24) == 2u, 1)) return MMU.MAIN_MEM[addr & 0x003FFFFFu]; return _MMU_read08<ARMCPU_ARM7,MMU_AT_DEBUG>(addr); }", spu_cpp, count=1)
           spu_cpp, _ = re.subn(r"static\s+inline\s+s8\s+read_s8\s*\(\s*u32\s+addr\s*\)\s*\{[^}]*\}", "static FORCEINLINE s8 read_s8(u32 addr) { if (__builtin_expect((addr >> 24) == 2u, 1)) return (s8)MMU.MAIN_MEM[addr & 0x003FFFFFu]; return (s8)_MMU_read08<ARMCPU_ARM7,MMU_AT_DEBUG>(addr); }", spu_cpp, count=1)
@@ -878,8 +1784,8 @@ jobs:
           lr = re.sub(r'("desmume_pointer_type"\s*,\s*"[^"]*;\s*)mouse\|touch(")', r'\1touch|mouse\2', lr)
           lr, n_vi = re.subn(
               r'(\{\s*"desmume_cpu_mode"\s*,\s*"[^"]*"\s*\}\s*,)',
-              r'{ "desmume_leap_arm9_clk", "LeapsterGS ARM9 Clock %; 50|55|45|40|35|65|75|100" },\n'
-              r'      { "desmume_leap_arm7_clk", "LeapsterGS ARM7 Clock %; 50|55|45|40|35|30|25|75|100" },\n'
+              r'{ "desmume_leap_arm9_clk", "LeapsterGS ARM9 Clock %; 100|75|65|55|50|45|40|35" },\n'
+              r'      { "desmume_leap_arm7_clk", "LeapsterGS ARM7 Clock %; 100|75|55|50|45|40|35|30|25" },\n'
               r'      { "desmume_leap_jit_burst", "LeapsterGS JIT Burst Ticks; 256|128|384|512|64|0" },\n'
               r'      \1',
               lr
@@ -908,7 +1814,7 @@ jobs:
                   lr = lr[:bi + 1] + " return; " + lr[bi + 1:]
 
           touch_fn_cpp = (
-              '#include "leap_v8_runtime.inc"\n'
+              '#include "leap_v9_runtime.inc"\n'
               "static void leap_nds_apply_touch_before_end(void) {\n"
               "   leap_poll_hw_touch();\n"
               "   bool down = g_hw_touch_down; int tx = g_hw_tx, ty = g_hw_ty;\n"
@@ -973,9 +1879,9 @@ jobs:
               '      struct retro_variable _bvar = { "desmume_jit_block_size", 0 };\n'
               "      if (environ_cb && environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &_bvar) && _bvar.value) { int _bv = atoi(_bvar.value); if (_bv >= 1 && _bv <= 100) g_leap_jit_blk = (uint32_t)_bv; } else g_leap_jit_blk = 32U;\n"
               '      struct retro_variable _k9 = { "desmume_leap_arm9_clk", 0 };\n'
-              "      if (environ_cb && environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &_k9) && _k9.value) { int _v = atoi(_k9.value); if (_v >= 20 && _v <= 100) g_leap_clk9_pct = (uint32_t)_v; } else g_leap_clk9_pct = 50U;\n"
+              "      if (environ_cb && environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &_k9) && _k9.value) { int _v = atoi(_k9.value); if (_v >= 20 && _v <= 100) g_leap_clk9_pct = (uint32_t)_v; } else g_leap_clk9_pct = 100U;\n"
               '      struct retro_variable _k7 = { "desmume_leap_arm7_clk", 0 };\n'
-              "      if (environ_cb && environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &_k7) && _k7.value) { int _v = atoi(_k7.value); if (_v >= 15 && _v <= 100) g_leap_clk7_pct = (uint32_t)_v; } else g_leap_clk7_pct = 50U;\n"
+              "      if (environ_cb && environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &_k7) && _k7.value) { int _v = atoi(_k7.value); if (_v >= 15 && _v <= 100) g_leap_clk7_pct = (uint32_t)_v; } else g_leap_clk7_pct = 100U;\n"
               '      struct retro_variable _bst = { "desmume_leap_jit_burst", 0 };\n'
               "      if (environ_cb && environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &_bst) && _bst.value) { int _v = atoi(_bst.value); if (_v >= 0 && _v <= 1024) g_leap_burst_ticks = (uint32_t)_v; } else g_leap_burst_ticks = 256U;\n"
               "      g_leap_cyc_mult[0] = (128U * 100U + (g_leap_clk9_pct >> 1)) / g_leap_clk9_pct;\n"
@@ -1027,10 +1933,10 @@ jobs:
           run_seg, n_exec = re.subn(r"(\bNDS_exec\s*(?:<[^>]*>)?\s*\([^;]*\)\s*;)", r"{ uint64_t _tx0 = leap_nds_us(); \1 g_n_exec_u += (leap_nds_us() - _tx0); }", run_seg, count=1)
           assert n_epi == 1 and n_exec == 1
           write_src("src/libretro/libretro.cpp", lr[:run_b + 1] + "\n   leap_nds_pre();\n" + run_seg + "\n   leap_nds_post();\n" + lr[run_e:])
-          log_msg(f"SUCCESS V8-M4: Patched all {n_vi} #ifdef option tables + 50/50% defaults + log_cb silence + unserialize JIT sync!")
+          log_msg(f"SUCCESS V9-M4: Patched all {n_vi} #ifdef option tables + 100/100% defaults + log_cb silence + unserialize JIT sync!")
 
-          with open("../../build_desmume_v8_report.txt", "a", encoding="utf-8") as rf:
-              rf.write("=== DESMUME-2015 V8 PATCH SUMMARY ===\n")
+          with open("../../build_desmume_v9_report.txt", "a", encoding="utf-8") as rf:
+              rf.write("=== DESMUME-2015 V9 PATCH SUMMARY ===\n")
               for line in report_lines: rf.write(line + "\n")
           EOF
 
@@ -1063,42 +1969,39 @@ jobs:
               DESMUME_JIT=0 \
               CC="arm-linux-gnueabi-gcc" \
               CXX="arm-linux-gnueabi-g++" \
-              -j$(nproc) 2>&1 | tee ../../build_desmume_v8.log
+              -j$(nproc) 2>&1 | tee ../../build_desmume_v9.log
 
-            echo "=== ELF SECTION & BSS RAM FOOTPRINT AUDIT ===" >> ../../build_desmume_v8_report.txt
-            arm-linux-gnueabi-size -A desmume2015_libretro.so >> ../../build_desmume_v8_report.txt
+            echo "=== ELF SECTION & BSS RAM FOOTPRINT AUDIT ===" >> ../../build_desmume_v9_report.txt
+            arm-linux-gnueabi-size -A desmume2015_libretro.so >> ../../build_desmume_v9_report.txt
 
-            echo "=== VERIFY V8 MENU OPTIONS IN COMPILED BINARY ===" >> ../../build_desmume_v8_report.txt
-            arm-linux-gnueabi-strings desmume2015_libretro.so | grep "desmume_leap_" >> ../../build_desmume_v8_report.txt
-            grep -q "desmume_leap_arm9_clk" ../../build_desmume_v8_report.txt
-            grep -q "desmume_leap_arm7_clk" ../../build_desmume_v8_report.txt
-            grep -q "desmume_leap_jit_burst" ../../build_desmume_v8_report.txt
+            echo "=== VERIFY V9 MENU OPTIONS IN COMPILED BINARY ===" >> ../../build_desmume_v9_report.txt
+            arm-linux-gnueabi-strings desmume2015_libretro.so | grep "desmume_leap_" >> ../../build_desmume_v9_report.txt
+            grep -q "desmume_leap_arm9_clk" ../../build_desmume_v9_report.txt
+            grep -q "desmume_leap_arm7_clk" ../../build_desmume_v9_report.txt
+            grep -q "desmume_leap_jit_burst" ../../build_desmume_v9_report.txt
 
-            echo "=== DYNAMIC EXPORTED SYMBOLS & GLIBC AUDIT ===" >> ../../build_desmume_v8_report.txt
-            arm-linux-gnueabi-nm -D desmume2015_libretro.so | grep " T " >> ../../build_desmume_v8_report.txt
-            grep -q " T retro_run" ../../build_desmume_v8_report.txt
-            arm-linux-gnueabi-objdump -T desmume2015_libretro.so | grep -o "GLIBC_[0-9.]*" | sort -uV >> ../../build_desmume_v8_report.txt
-            if grep -Eq "GLIBC_2\.(1[89]|[2-9][0-9])" ../../build_desmume_v8_report.txt; then
+            echo "=== DYNAMIC EXPORTED SYMBOLS & GLIBC AUDIT ===" >> ../../build_desmume_v9_report.txt
+            arm-linux-gnueabi-nm -D desmume2015_libretro.so | grep " T " >> ../../build_desmume_v9_report.txt
+            grep -q " T retro_run" ../../build_desmume_v9_report.txt
+            arm-linux-gnueabi-objdump -T desmume2015_libretro.so | grep -o "GLIBC_[0-9.]*" | sort -uV >> ../../build_desmume_v9_report.txt
+            if grep -Eq "GLIBC_2\.(1[89]|[2-9][0-9])" ../../build_desmume_v9_report.txt; then
               echo "ERROR: Found GLIBC > 2.17 symbol!" >&2
               exit 1
             fi
 
             arm-linux-gnueabi-strip -s desmume2015_libretro.so
-            ls -lh desmume2015_libretro.so >> ../../build_desmume_v8_report.txt
+            ls -lh desmume2015_libretro.so >> ../../build_desmume_v9_report.txt
             cp desmume2015_libretro.so ../../desmume2015_libretro.so
           '
-          ls -lh desmume2015_libretro.so desmume2015_libretro.info build_desmume_v8.log build_desmume_v8_report.txt ref_arm_jit.cpp ref_ndsexec_mmu.txt
+          ls -lh desmume2015_libretro.so desmume2015_libretro.info build_desmume_v9.log build_desmume_v9_report.txt
 
-      - name: Upload DeSmuME V8 Core + Info + Build Log + Source Refs
+      - name: Upload DeSmuME V9 Core + Info + Build Log + Audit Report
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: desmume2015_libretro_v8
+          name: desmume2015_libretro_v9
           path: |
             desmume2015_libretro.so
             desmume2015_libretro.info
-            build_desmume_v8.log
-            build_desmume_v8_report.txt
-            ref_arm_jit.cpp
-            ref_arm_gen.txt
-            ref_ndsexec_mmu.txt
+            build_desmume_v9.log
+            build_desmume_v9_report.txt
