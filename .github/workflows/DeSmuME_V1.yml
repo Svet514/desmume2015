@@ -1,4 +1,4 @@
-name: Build DeSmuME-2015 V13-B (4KB Fastmem+VRAM/BIOS/IO + Fwd/Back Loop Link + Coarse ARM7 + 2D Scanline Batch + 3D Dedup)
+name: Build DeSmuME-2015 V13-B-v3 (Touch/KEYINPUT Fix + 4KB Fastmem + Fwd/Back Loop Link + 2D Scanline Batch + 3D Dedup)
 
 on:
   workflow_dispatch:
@@ -34,9 +34,10 @@ jobs:
           LeapJitCtx g_leap_jit_ctx[2] = { { 0u, 0u, NULL, 0u, 0u }, { 0u, 0u, NULL, 0u, 0u } };
           }
 
-          struct LeapFwdPatch { uint32_t target_pc, movw_idx, b_idx; uint8_t proc, active; };
+          struct LeapFwdPatch { uint32_t target_pc, movw_idx, b_idx; uint8_t proc, thumb, active; };
           static LeapFwdPatch g_leap_fwd_tbl[512][4];
-          extern "C" { uintptr_t g_leap_fast_r[2][0x8000]; uintptr_t g_leap_fast_w[2][0x8000]; uint8_t g_leap_jit_itcm4k = 0; uint8_t g_leap_fast_dirty = 1; }
+          extern "C" void leap_clear_fwd_patches(void) { memset(g_leap_fwd_tbl, 0, sizeof(g_leap_fwd_tbl)); }
+          extern "C" { uintptr_t g_leap_fast_r[2][0x10000]; uintptr_t g_leap_fast_w[2][0x10000]; uint8_t g_leap_jit_itcm4k = 0; uint8_t g_leap_fast_dirty = 1; }
           extern "C" void leap_rebuild_fastmem_views(void) {
              memset(g_leap_fast_r, 0, sizeof(g_leap_fast_r)); memset(g_leap_fast_w, 0, sizeof(g_leap_fast_w));
              for (uint32_t pg = 0u; pg < 0x2000u; ++pg) {
@@ -60,16 +61,11 @@ jobs:
                    }
                 }
              }
-             for (uint32_t pg = 0x6000u; pg < 0x6800u; ++pg) {
-                uint32_t bk = pg >> 8, msk = MMU.MMU_MASK[0][bk]; uint8_t *m = MMU.MMU_MEM[0][bk];
-                if (m && msk >= 0xFFFu) g_leap_fast_r[0][pg] = (uintptr_t)(m + ((pg << 12) & msk)) - (pg << 12);
-             }
              for (uint32_t pg = 0x6800u; pg < 0x68A4u; ++pg) {
-                uintptr_t b = (uintptr_t)(MMU.ARM9_LCD + ((pg - 0x6800u) << 12)) - (pg << 12);
-                g_leap_fast_r[0][pg] = g_leap_fast_w[0][pg] = b;
+                g_leap_fast_r[0][pg] = (uintptr_t)(MMU.ARM9_LCD + ((pg - 0x6800u) << 12)) - (pg << 12);
              }
              uint32_t dp = (MMU.DTCMRegion >> 12) & ~3u;
-             if (dp + 3u < 0x8000u) {
+             if (dp + 3u < 0x10000u) {
                 for (uint32_t k = 0u; k < 4u; ++k)
                    g_leap_fast_r[0][dp + k] = g_leap_fast_w[0][dp + k] = (uintptr_t)(MMU.ARM9_DTCM + (k << 12)) - ((dp + k) << 12);
              }
@@ -408,7 +404,7 @@ jobs:
              (void)sp_hint;
              if (size_idx == 2u)      { block->tst(0, alu2::imm(3)); cm.branch_slots[cm.num_branches++] = block->emit_branch_slot(NE); }
              else if (size_idx == 1u) { block->tst(0, alu2::imm(1)); cm.branch_slots[cm.num_branches++] = block->emit_branch_slot(NE); }
-             block->movs(3, alu2::reg_shift_imm(0, LSR, (!is_load && size_idx == 0u) ? 26 : 27));
+             block->movs(3, alu2::reg_shift_imm(0, LSR, 28));
              cm.branch_slots[cm.num_branches++] = block->emit_branch_slot(NE);
              block->mov(1, alu2::reg_shift_imm(0, LSR, 12));
              block->emit_movw_movt(2, (uint32_t)(uintptr_t)(is_load ? g_leap_fast_r[block_procnum] : g_leap_fast_w[block_procnum]));
@@ -466,7 +462,7 @@ jobs:
 
              const uint32_t aligned  = start_addr & ~3u;
              const uint32_t end_byte = aligned + bytes - 1u;
-             u32 *fast_p = ((aligned >> 27) == 0u && (aligned >> 12) == (end_byte >> 12) && g_leap_fast_w[PROCNUM][aligned >> 12])
+             u32 *fast_p = ((aligned >> 28) == 0u && (aligned >> 12) == (end_byte >> 12) && g_leap_fast_w[PROCNUM][aligned >> 12])
                 ? (u32 *)(g_leap_fast_w[PROCNUM][aligned >> 12] + aligned) : (u32 *)NULL;
              if (!fast_p)
 
@@ -526,7 +522,7 @@ jobs:
 
              const uint32_t aligned  = start_addr & ~3u;
              const uint32_t end_byte = aligned + bytes - 1u;
-             const u32 *fast_p = ((aligned >> 27) == 0u && (aligned >> 12) == (end_byte >> 12) && g_leap_fast_r[PROCNUM][aligned >> 12])
+             const u32 *fast_p = ((aligned >> 28) == 0u && (aligned >> 12) == (end_byte >> 12) && g_leap_fast_r[PROCNUM][aligned >> 12])
                 ? (const u32 *)(g_leap_fast_r[PROCNUM][aligned >> 12] + aligned) : (const u32 *)NULL;
              if (!fast_p)
 
@@ -1835,7 +1831,7 @@ jobs:
              if (!g_ntfp) {
                 g_ntfp = fopen("/tmp/nds_telemetry.log", "w");
                 if (g_ntfp) {
-                   fprintf(g_ntfp, "=== DeSmuME-2015 LeapsterGS V13-B (4KB Fastmem+VRAM/BIOS/IO + Fwd/Back Link + Coarse ARM7 + 2D Batch + 3D Dedup) ===\n");
+                   fprintf(g_ntfp, "=== DeSmuME-2015 LeapsterGS V13-B-v3 (Touch/KEYINPUT Fix + 4KB Fastmem + Fwd/Back Link + 2D Batch + 3D Dedup) ===\n");
                    fprintf(g_ntfp, "sec | wall | emu_ms | fps | r/skp | jit/blk@9/7:bst | view_eng | cpu_ms | jcmp(b)   | gpu2d | spu_ms | chain  | vcb_ms | aud_ms | touch\n");
                    fflush(g_ntfp);
                 }
@@ -2092,13 +2088,13 @@ jobs:
 
           jit_prof_hdr = (
               "#include <stdint.h>\n#include <string.h>\n"
-              'extern "C" {\nextern uint8_t g_leap_jit_itcm4k; extern uint8_t g_leap_fast_dirty;\nuint32_t g_leap_jit_main4k[32] = {0};\nuint32_t g_leap_jit_wram4k = 0;\nuint32_t g_leap_last_dtcm_reg = 0xFFFFFFFFu;\nuint64_t leap_nds_us(void);\nvoid leap_nds_add_jit(uint32_t dt_us);\n}\n'
+              'extern "C" {\nextern uint8_t g_leap_jit_itcm4k; extern uint8_t g_leap_fast_dirty; void leap_clear_fwd_patches(void);\nuint32_t g_leap_jit_main4k[32] = {0};\nuint32_t g_leap_jit_wram4k = 0;\nuint32_t g_leap_last_dtcm_reg = 0xFFFFFFFFu;\nuint64_t leap_nds_us(void);\nvoid leap_nds_add_jit(uint32_t dt_us);\n}\n'
               "struct LeapJitCompileScope { uint64_t _t0; LeapJitCompileScope() : _t0(leap_nds_us()) {} ~LeapJitCompileScope() { leap_nds_add_jit((uint32_t)(leap_nds_us() - _t0)); } };\n"
           )
           jit_mirror_helper = (
               "\nstatic void leap_fix_jit_mem_mirrors(void) {\n"
               "   memset(g_leap_jit_main4k, 0, sizeof(g_leap_jit_main4k));\n"
-              "   g_leap_jit_wram4k = 0U; g_leap_jit_itcm4k = 0U; g_leap_fast_dirty = 1U;\n"
+              "   g_leap_jit_wram4k = 0U; g_leap_jit_itcm4k = 0U; g_leap_fast_dirty = 1U; leap_clear_fwd_patches();\n"
               "   g_leap_last_dtcm_reg = MMU.DTCMRegion;\n"
               "#ifdef MAPPED_JIT_FUNCS\n"
               "   for (int _p = 0; _p < 2; ++_p) {\n"
@@ -2384,7 +2380,7 @@ jobs:
               "      uint32_t *_ins = block->raw_base();\n"
               "      for (int _s = 0; _s < 4; ++_s) {\n"
               "         LeapFwdPatch &_fp = g_leap_fwd_tbl[_bh][_s];\n"
-              "         if (_fp.active && _fp.proc == PROCNUM && _fp.target_pc == base) {\n"
+              "         if (_fp.active && _fp.proc == PROCNUM && _fp.thumb == (uint8_t)thumb && _fp.target_pc == base) {\n"
               "            uint32_t _lo = _self_fn & 0xFFFFu, _hi = (_self_fn >> 16) & 0xFFFFu;\n"
               "            _ins[_fp.movw_idx]      = 0xE3001000u | ((_lo & 0xF000u) << 4) | (_lo & 0x0FFFu);\n"
               "            _ins[_fp.movw_idx + 1u] = 0xE3401000u | ((_hi & 0xF000u) << 4) | (_hi & 0x0FFFu);\n"
@@ -2413,7 +2409,7 @@ jobs:
               "            if (!_in_pool) {\n"
               "               uint32_t _fh = ((_tpc >> 1) ^ (_tpc >> 11) ^ (PROCNUM * 131u)) & 511u; int _pick = (int)((_tpc >> 3) & 3u);\n"
               "               for (int _s = 0; _s < 4; ++_s) if (!g_leap_fwd_tbl[_fh][_s].active) { _pick = _s; break; }\n"
-              "               g_leap_fwd_tbl[_fh][_pick] = (LeapFwdPatch){ _tpc, _mw_idx, _b_idx, (uint8_t)PROCNUM, 1u };\n"
+              "               if (!g_leap_has_alt_br || ((_tpc & 1u) == 0u)) g_leap_fwd_tbl[_fh][_pick] = (LeapFwdPatch){ _tpc, _mw_idx, _b_idx, (uint8_t)PROCNUM, (uint8_t)thumb, 1u };\n"
               "            }\n"
               "         }\n"
               "      }\n"
@@ -2469,7 +2465,7 @@ jobs:
               "         if (_off >= 0x240u && _off <= 0x249u) g_leap_fast_dirty = 1;\n"
               "         if ((_off >= 0x180u && _off < 0x18Cu) || _off == 0x247u) g_leap_ipc_sync = 1;\n"
               "         if ((_off >= 0xB0u && _off < 0xE0u) || (_off >= 0x100u && _off < 0x110u) ||\n"
-              "             (_off >= 0x180u && _off < 0x1C0u) || (_off >= 0x208u && _off < 0x24Au) || (_off >= 0x280u && _off < 0x2C0u) || _off >= 0x300u)\n"
+              "             (_off >= 0x180u && _off <= 0x1C4u) || (_off >= 0x208u && _off < 0x24Au) || (_off >= 0x280u && _off < 0x2C0u) || _off >= 0x300u)\n"
               "            g_leap_io_break = 1;\n"
               "      }\n"
               "   }\n"
@@ -2503,14 +2499,12 @@ jobs:
                   rd_bios = f"MMU.ARM9_BIOS[{a} & 0x7FFFu]" if sz == "08" else (f"*(const u16 *)(MMU.ARM9_BIOS + ({a} & 0x7FFEu))" if sz == "16" else f"*(const u32 *)(MMU.ARM9_BIOS + ({a} & 0x7FFCu))")
                   rd_lcd  = f"MMU.ARM9_LCD[{a} - 0x06800000u]" if sz == "08" else (f"*(const u16 *)(MMU.ARM9_LCD + (({a} - 0x06800000u) & ~1u))" if sz == "16" else f"*(const u32 *)(MMU.ARM9_LCD + (({a} - 0x06800000u) & ~3u))")
                   rd_bnk  = f"MMU.MMU_MEM[0][_b][{a} & _m]" if sz == "08" else (f"*(const u16 *)(MMU.MMU_MEM[0][_b] + ({a} & _m & ~1u))" if sz == "16" else f"*(const u32 *)(MMU.MMU_MEM[0][_b] + ({a} & _m & ~3u))")
-                  rd_io   = "" if sz == "08" else (f"if ({a} == 0x04000004u || {a} == 0x04000006u || {a} == 0x04000130u || {a} == 0x04000280u || {a} == 0x040002B0u || ({a} >= 0x04000290u && {a} <= 0x0400029Eu)) return *(const u16 *)(MMU.ARM9_REG + ({a} & 0xFFFEu));" if sz == "16" else f"if ({a} == 0x04000280u || {a} == 0x040002B0u || {a} == 0x040002B4u || ({a} >= 0x04000290u && {a} <= 0x0400029Cu)) return *(const u32 *)(MMU.ARM9_REG + ({a} & 0xFFFCu));")
                   return (m.group(0) +
                           f"\n\tif (({a} >> 24) == 2u && (({a} ^ MMU.DTCMRegion) & ~0x3FFFu) != 0u) {{ return {rd_main}; }}"
                           f"\n\tif ({a} < 0x02000000u && (({a} ^ MMU.DTCMRegion) & ~0x3FFFu) != 0u) {{ return {rd_itcm}; }}"
                           f"\n\tif (({a} & 0xFFFF8000u) == 0xFFFF0000u) {{ return {rd_bios}; }}"
                           f"\n\tif ({a} >= 0x06800000u && {a} < 0x068A4000u) {{ return {rd_lcd}; }}"
-                          f"\n\tif ((({a} >> 24) == 3u || ({a} >> 24) == 5u || ({a} >> 24) == 6u || ({a} >> 24) == 7u) && MMU.MMU_MEM[0][{a} >> 20]) {{ u32 _b = {a} >> 20, _m = MMU.MMU_MASK[0][_b]; if (_m) return {rd_bnk}; }}"
-                          f"\n\t{rd_io}"
+                          f"\n\tif ((({a} >> 24) == 3u || ({a} >> 24) == 5u || ({a} >> 24) == 7u) && MMU.MMU_MEM[0][{a} >> 20]) {{ u32 _b = {a} >> 20, _m = MMU.MMU_MASK[0][_b]; if (_m) return {rd_bnk}; }}"
                           f"\n\tg_n_mmu_slow++; if (({a} >> 24) == 4u) g_n_mmu_r04++; else if (({a} >> 24) == 6u) g_n_mmu_r06++;\n\t")
 
               def repl_r7(m):
@@ -2817,9 +2811,7 @@ jobs:
           nrst_b = nds_cpp.index("{", m_nrst.start())
           write_src("src/NDSSystem.cpp", nds_hdr + nds_cpp[:nrst_b + 1] + "\n" + fast_cfg_block + nds_cpp[nrst_b + 1:])
 
-          nds_after = read_src("src/NDSSystem.cpp")
-          nds_after, n_cstep = re.subn(r"(\b(?:std::)?min\s*(?:<[^>]+>)?\s*\([^,()]+,\s*)100(\s*\))", r"\1(g_leap_ipc_sync ? (g_leap_ipc_sync = 0, 128) : 1024)\2", nds_after)
-          if n_cstep > 0: write_src("src/NDSSystem.cpp", nds_after)
+          n_cstep = 0
 
           g3d = read_src("src/gfx3d.cpp")
           g3d, n_gxf = re.subn(
@@ -3012,7 +3004,7 @@ jobs:
               "      if (g_leap_burst_ticks == 0U) { g_leap_burst_raw[0] = 0U; g_leap_burst_raw[1] = 0U; }\n"
               "      else {\n"
               "         g_leap_burst_raw[0] = g_leap_burst_ticks;\n"
-              "         g_leap_burst_raw[1] = g_leap_burst_ticks;\n"
+              "         g_leap_burst_raw[1] = (g_leap_burst_ticks >> 1) ? (g_leap_burst_ticks >> 1) : 1U;\n"
               "      }\n"
               "      scale = 1; hybrid_layout_scale = 1;\n"
               "      current_layout = g_leap_view_top ? LAYOUT_TOP_ONLY : LAYOUT_BOTTOM_ONLY;\n"
@@ -3121,7 +3113,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: desmume2015_libretro_v13b
+          name: desmume2015_libretro_v13b_v3
           path: |
             desmume2015_libretro.so
             desmume2015_libretro.info
