@@ -1,4 +1,4 @@
-name: Build DeSmuME-2015 V12 (ARMv5TE Math/DSP JIT + Direct Block Chaining + Smart IO-Break + Low-FPS Audio Smooth)
+name: Build DeSmuME-2015 V12-v3 (ARMv5TE Math/DSP JIT + Direct Block Chaining + Smart IO-Break + Low-FPS Audio Smooth)
 
 on:
   workflow_dispatch:
@@ -1642,7 +1642,8 @@ jobs:
           uint8_t  g_leap_io_break = 0U;
           uint32_t g_n_burst_chains = 0U;
           uint32_t g_n_jit_interp = 0U;
-          bool g_leap_aud_smooth = true;
+          uint32_t g_n_mmu_slow = 0U;
+          bool g_leap_aud_smooth = false;
           bool g_leap_view_top = false;
           bool g_leap_skip_gpu = false;
           uint8_t g_leap_cap_hold = 0U;
@@ -1769,7 +1770,7 @@ jobs:
                    g_leap_merged_vars[o].key = "desmume_leap_burst_v11";
                    g_leap_merged_vars[o++].value = "LeapsterGS JIT Burst Ticks; 512|768|1024|384|256|128|0";
                    g_leap_merged_vars[o].key = "desmume_leap_aud_smooth";
-                   g_leap_merged_vars[o++].value = "LeapsterGS Low-FPS Audio Smooth; enabled|disabled";
+                   g_leap_merged_vars[o++].value = "LeapsterGS Low-FPS Audio Smooth; disabled|enabled";
                    for (size_t k = 0; in_v[k].key != NULL && in_v[k].value != NULL && o < 127; ++k) {
                       size_t kl = strlen(in_v[k].key) + 1u, vl = strlen(in_v[k].value) + 1u;
                       if (sp + kl + vl <= sizeof(g_leap_var_strbuf)) {
@@ -1829,7 +1830,7 @@ jobs:
              if (!g_ntfp) {
                 g_ntfp = fopen("/tmp/nds_telemetry.log", "w");
                 if (g_ntfp) {
-                   fprintf(g_ntfp, "=== DeSmuME-2015 LeapsterGS V12 (ARMv5TE Math/DSP JIT + Direct Block Chaining + Smart IO-Break + Audio Smooth) ===\n");
+                   fprintf(g_ntfp, "=== DeSmuME-2015 LeapsterGS V12-v3 (ARMv5TE Math/DSP JIT + Direct Block Chaining + Smart IO-Break + Audio Smooth) ===\n");
                    fprintf(g_ntfp, "sec | wall | emu_ms | fps | r/skp | jit/blk@9/7:bst | view_eng | cpu_ms | jcmp(b)   | gpu2d | spu_ms | chain  | vcb_ms | aud_ms | touch\n");
                    fflush(g_ntfp);
                 }
@@ -1872,8 +1873,8 @@ jobs:
                 g_leap_orig_aud(g_rs_out, 1024U);
                 g_leap_orig_aud(g_rs_out, 1024U);
              }
-             const uint64_t dt_u = (s_last_aud_us && now_u > s_last_aud_us) ? (now_u - s_last_aud_us) : 16667ULL;
-             s_last_aud_us = now_u;
+             const uint64_t dt_u = (g_n_pre_u && now_u > g_n_pre_u) ? (now_u - g_n_pre_u) : 16667ULL;
+             (void)s_last_aud_us;
 
              uint32_t in_f = (uint32_t)frames;
              g_n_in_aud_f += in_f;
@@ -1985,7 +1986,7 @@ jobs:
                             (unsigned)g_leap_clk7_pct, (unsigned)g_leap_burst_ticks);
                    const bool _main_vis = (g_leap_view_top == (nds.power1.dispswap != 0));
                    snprintf(vbuf, sizeof(vbuf), "%s:%s", g_leap_view_top ? "TOP" : "BTM", _main_vis ? "MainA" : "SubB");
-                   snprintf(cbuf, sizeof(cbuf), "%u(%u/%u)", g_n_jit_u / 1000U, g_n_jit_cnt, g_n_jit_interp);
+                   snprintf(cbuf, sizeof(cbuf), "%u(%u/%uk)", g_n_jit_u / 1000U, g_n_jit_cnt, g_n_mmu_slow / 1000U);
                    if (g_n_tch_frames > 0) snprintf(tbuf, sizeof(tbuf), "%d,%d(%u)", g_leap_tch_x, g_leap_tch_y, g_n_tch_frames);
                    else snprintf(tbuf, sizeof(tbuf), "m%d:-", g_touch_mode);
                    fprintf(g_ntfp, "%3u | %4u | %6u | %3u | %-5s | %-15s | %-8s | %6u | %-9s | %5u | %6u | %6u | %6u | %6u | %s\n",
@@ -1997,7 +1998,7 @@ jobs:
                 }
                 g_n_win_u = u; g_n_emu_u = g_n_exec_u = 0;
                 g_n_fps = g_n_vreal = g_n_vskp = 0;
-                g_n_gpu2d_u = g_n_gpu3d_u = g_n_spu_u = g_n_jit_u = g_n_jit_cnt = g_n_jit_interp = g_n_burst_chains = 0;
+                g_n_gpu2d_u = g_n_gpu3d_u = g_n_spu_u = g_n_jit_u = g_n_jit_cnt = g_n_jit_interp = g_n_mmu_slow = g_n_burst_chains = 0;
                 g_n_blt_u = g_n_vcb_u = g_n_in_aud_f = g_n_tch_frames = 0;
              }
           }
@@ -2434,14 +2435,14 @@ jobs:
 
           mmu_v11_decl = (
               "#include <stdint.h>\n"
-              'extern "C" { extern uint8_t g_leap_io_break; extern uint32_t g_leap_jit_main4k[32]; extern uint32_t g_leap_jit_wram4k; }\n'
+              'extern "C" { extern uint8_t g_leap_io_break; extern uint32_t g_leap_jit_main4k[32]; extern uint32_t g_leap_jit_wram4k; extern uint32_t g_n_mmu_slow; }\n'
               "#define LEAP_JIT_HAS_MAIN(a) ((g_leap_jit_main4k[(((u32)(a) >> 12) & 0x3FFu) >> 5] >> ((((u32)(a) >> 12) & 31U))) & 1U)\n"
               "#define LEAP_JIT_HAS_WRAM(a) ((g_leap_jit_wram4k >> (((u32)(a) >> 12) & 15U)) & 1U)\n"
               "static inline void leap_io_write_check(u32 a) {\n"
               "   const u32 _off = a - 0x04000000u;\n"
               "   if (__builtin_expect(_off < 0x304u, 0)) {\n"
               "      if ((_off >= 0xB0u && _off < 0xE0u) || (_off >= 0x100u && _off < 0x110u) ||\n"
-              "          (_off >= 0x180u && _off < 0x1C0u) || (_off >= 0x208u && _off < 0x24Au) || _off >= 0x300u)\n"
+              "          (_off >= 0x180u && _off < 0x1C0u) || (_off >= 0x208u && _off < 0x24Au) || (_off >= 0x280u && _off < 0x2C0u) || _off >= 0x300u)\n"
               "         g_leap_io_break = 1;\n"
               "   }\n"
               "}\n"
@@ -2470,7 +2471,8 @@ jobs:
                   nonlocal cnt_r; cnt_r += 1
                   sz, a = m.group(1), m.group(2)
                   rd_main = f"MMU.MAIN_MEM[{a} & 0x003FFFFFu]" if sz == "08" else (f"*(const u16 *)(MMU.MAIN_MEM + ({a} & 0x003FFFFEu))" if sz == "16" else f"*(const u32 *)(MMU.MAIN_MEM + ({a} & 0x003FFFFCu))")
-                  return m.group(0) + f"\n\tif (({a} >> 24) == 2u) {{ return {rd_main}; }}\n\t"
+                  rd_itcm = f"MMU.ARM9_ITCM[{a} & 0x7FFFu]" if sz == "08" else (f"*(const u16 *)(MMU.ARM9_ITCM + ({a} & 0x7FFEu))" if sz == "16" else f"*(const u32 *)(MMU.ARM9_ITCM + ({a} & 0x7FFCu))")
+                  return m.group(0) + f"\n\tif (({a} >> 24) == 2u) {{ return {rd_main}; }}\n\tif ({a} < 0x02000000u) {{ return {rd_itcm}; }}\n\tg_n_mmu_slow++;\n\t"
 
               def repl_r7(m):
                   nonlocal cnt_r; cnt_r += 1
@@ -2486,8 +2488,8 @@ jobs:
                   sz, a, v = m.group(1), m.group(2), m.group(3)
                   wr_main = f"MMU.MAIN_MEM[{a} & 0x003FFFFFu] = {v}" if sz == "08" else (f"*(u16 *)(MMU.MAIN_MEM + ({a} & 0x003FFFFEu)) = {v}" if sz == "16" else f"*(u32 *)(MMU.MAIN_MEM + ({a} & 0x003FFFFCu)) = {v}")
                   return (m.group(0) +
-                          f"\n\tif (({a} >> 24) == 2u && !LEAP_JIT_HAS_MAIN({a})) {{ {wr_main}; return; }}"
-                          f"\n\tleap_io_write_check({a});\n\t")
+                          f"\n\tif (({a} >> 24) == 2u) {{ if (LEAP_JIT_HAS_MAIN({a})) {{ JIT.MAIN_MEM[({a} & 0x003FFFFEu) >> 1] = 0; JIT.MAIN_MEM[(({a} + 2u) & 0x003FFFFEu) >> 1] = 0; }} {wr_main}; return; }}"
+                          f"\n\tg_n_mmu_slow++; leap_io_write_check({a});\n\t")
 
               def repl_w7(m):
                   nonlocal cnt_w; cnt_w += 1
@@ -2508,7 +2510,7 @@ jobs:
 
           mmu_cpp, n_mr, n_mw = inject_mmu_fastpaths(mmu_cpp)
           assert n_mr == 6 and n_mw == 6, f"Expected 6 MMU reads & 6 writes, got r={n_mr}, w={n_mw}"
-          write_src("src/MMU.cpp", mmu_cpp)
+          write_src("src/MMU.cpp", '#include "arm_jit.h"\n' + mmu_cpp)
 
           if os.path.exists("src/texcache.cpp"):
               tc, n_tc = re.subn(r"\b(?:16|32|64)\s*\*\s*1024\s*\*\s*1024\b", "(2*1024*1024)", read_src("src/texcache.cpp"))
@@ -2783,7 +2785,7 @@ jobs:
                       '   { "desmume_leap_burst_v11", "LeapsterGS JIT Burst Ticks", NULL, "Max raw CPU ticks chained in-JIT per scheduler burst.", NULL, NULL, '
                       '{ {"512",NULL},{"768",NULL},{"1024",NULL},{"384",NULL},{"256",NULL},{"128",NULL},{"0","disabled"},{NULL,NULL} }, "512" },\n'
                       '   { "desmume_leap_aud_smooth", "LeapsterGS Low-FPS Audio Smooth", NULL, "Pitch-preserving grain fill below 51 FPS to prevent ALSA underrun chopping.", NULL, NULL, '
-                      '{ {"enabled",NULL},{"disabled",NULL},{NULL,NULL} }, "enabled" },\n'
+                      '{ {"disabled",NULL},{"enabled",NULL},{NULL,NULL} }, "disabled" },\n'
                   )
                   lco, n_lco = re.subn(r"(retro_core_option_v2_definition\s+option_defs_us\s*\[\s*\]\s*=\s*\{)", r"\1" + opt_inj_c, lco, count=1)
                   assert n_lco == 1
@@ -2796,7 +2798,7 @@ jobs:
                       '   { "desmume_leap_burst_v11", "LeapsterGS JIT Burst Ticks", "Max raw CPU ticks chained in-JIT per scheduler burst.", '
                       '{ {"512",NULL},{"768",NULL},{"1024",NULL},{"384",NULL},{"256",NULL},{"128",NULL},{"0","disabled"},{NULL,NULL} }, "512" },\n'
                       '   { "desmume_leap_aud_smooth", "LeapsterGS Low-FPS Audio Smooth", "Pitch-preserving grain fill below 51 FPS to prevent ALSA underrun chopping.", '
-                      '{ {"enabled",NULL},{"disabled",NULL},{NULL,NULL} }, "enabled" },\n'
+                      '{ {"disabled",NULL},{"enabled",NULL},{NULL,NULL} }, "disabled" },\n'
                   )
                   lco, n_lco = re.subn(r"(retro_core_option_definition\s+option_defs_us\s*\[\s*\]\s*=\s*\{)", r"\1" + opt_inj_c, lco, count=1)
                   assert n_lco == 1
@@ -2808,7 +2810,7 @@ jobs:
               r'{ "desmume_leap_arm9_clk", "LeapsterGS ARM9 Clock %; 100|75|65|55|50|45|40|35" },\n'
               r'      { "desmume_leap_arm7_clk", "LeapsterGS ARM7 Clock %; 100|75|55|50|45|40|35|30|25" },\n'
               r'      { "desmume_leap_burst_v11", "LeapsterGS JIT Burst Ticks; 512|768|1024|384|256|128|0" },\n'
-              r'      { "desmume_leap_aud_smooth", "LeapsterGS Low-FPS Audio Smooth; enabled|disabled" },\n'
+              r'      { "desmume_leap_aud_smooth", "LeapsterGS Low-FPS Audio Smooth; disabled|enabled" },\n'
               r'      \1',
               lr
           )
@@ -2907,8 +2909,8 @@ jobs:
               '      struct retro_variable _bst = { "desmume_leap_burst_v11", 0 };\n'
               "      if (environ_cb && environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &_bst) && _bst.value) { int _v = atoi(_bst.value); if (_v >= 0 && _v <= 1024) g_leap_burst_ticks = (uint32_t)_v; } else g_leap_burst_ticks = 512U;\n"
               '      struct retro_variable _asm = { "desmume_leap_aud_smooth", 0 };\n'
-              '      if (environ_cb && environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &_asm) && _asm.value && !strcmp(_asm.value, "disabled")) g_leap_aud_smooth = false;\n'
-              "      else g_leap_aud_smooth = true;\n"
+              '      if (environ_cb && environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &_asm) && _asm.value && !strcmp(_asm.value, "enabled")) g_leap_aud_smooth = true;\n'
+              "      else g_leap_aud_smooth = false;\n"
               "      g_leap_cyc_mult[0] = (128U * 100U + (g_leap_clk9_pct >> 1)) / g_leap_clk9_pct;\n"
               "      g_leap_cyc_mult[1] = (128U * 100U + (g_leap_clk7_pct >> 1)) / g_leap_clk7_pct;\n"
               "      if (g_leap_burst_ticks == 0U) { g_leap_burst_raw[0] = 0U; g_leap_burst_raw[1] = 0U; }\n"
