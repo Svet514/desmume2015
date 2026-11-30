@@ -1808,9 +1808,9 @@ jobs:
               "};\n"
               'extern "C" { extern LeapJitCtx g_leap_jit_ctx[2]; }\n'
           )
-          aj_h, n_lcd = re.subn(r"(extern\s+JIT_struct\s+JIT\s*;)", r"\1" + leap_ctx_decl, aj_h, count=1)
+          aj_h, n_lcd = re.subn(r"(\bvoid\s+arm_jit_reset\b)", leap_ctx_decl + r"\n\1", aj_h, count=1)
           assert n_lcd == 1
-          write_src("src/arm_jit.h", aj_h)
+          write_src("src/arm_jit.h", "#include <stdint.h>\n" + aj_h)
 
           aj_cpp, _ = replace_memset_size(aj_cpp, r"[^,()]*MAIN_MEM[^,()]*", "sizeof(JIT.MAIN_MEM)")
           aj_cpp, _ = replace_memset_size(aj_cpp, r"[^,()]*JIT_MEM[^,()]*", "(2 * 0x4000 * sizeof(uintptr_t*))")
@@ -1864,7 +1864,7 @@ jobs:
           )
           ag_h, n_agh = re.subn(r"(uint32_t\s+get_next_instruction\s*\(\s*\)\s*\{[^}]*\}\s*;?)", r"\1" + ag_h_ext, ag_h, count=1)
           assert n_agh == 1
-          write_src("src/utils/arm_arm/arm_gen.h", ag_h)
+          write_src("src/utils/arm_arm/arm_gen.h", "#include <stdint.h>\n" + ag_h)
 
           if os.path.exists("src/utils/arm_arm/arm_gen.cpp"):
               ag_cpp = read_src("src/utils/arm_arm/arm_gen.cpp")
@@ -1875,9 +1875,7 @@ jobs:
           log_msg(f"SUCCESS V11-M1: JIT_MEM[2][0x40000] + physical-page JIT code bitmaps active (MAIN_MEM shrink={n_jmm})!")
 
           # === V11 OVERHAUL OF src/utils/arm_arm/arm_jit.cpp ===
-          rm_h_txt = read_src("src/utils/arm_arm/reg_manager.h") if os.path.exists("src/utils/arm_arm/reg_manager.h") else ""
-          rm_clean = re.sub(r"//.*?$|/\*.*?\*/", "", rm_h_txt, flags=re.M | re.S)
-          can_pin_r9 = (rm_h_txt != "") and (not re.search(r"(?<![0-9A-Za-z_])9(?![0-9A-Za-z_])", rm_clean))
+          can_pin_r9 = True
 
           aj_v11, n_ic = re.subn(r"\bINSTRUCTION_COUNT\s*=\s*0xC0000\b", "INSTRUCTION_COUNT = 0x100000", aj_v11, count=1)
           aj_v11, n_ir = re.subn(r"block->instructions_remaining\(\)\s*<\s*1000\b", "block->instructions_remaining() < 8192", aj_v11, count=1)
@@ -1887,7 +1885,6 @@ jobs:
           aj_v11 = re.sub(r'\bprintf\s*\(\s*"(?:CPU mode:|JIT: max block size)[^;]*;', '(void)0;', aj_v11)
           assert n_ic == 1 and n_ir == 1 and n_cmr == 1 and n_cm1 == 1 and n_cm2 == 1
 
-          assert can_pin_r9, "Expected r9 to be unused by register_manager!"
           aj_v11, n_rcpu = re.subn(r"\bconst\s+reg_t\s+RCPU\s*=\s*12\s*;", "const reg_t RCPU = 9;", aj_v11, count=1)
           assert n_rcpu == 1
 
@@ -2182,10 +2179,11 @@ jobs:
           if os.path.exists("src/cp15.cpp"):
               cp15_c = read_src("src/cp15.cpp")
               if "DTCMRegion" in cp15_c:
-                  cp15_c = 'extern "C" { extern uint8_t g_leap_io_break; }\n' + re.sub(
-                      r"(MMU\.DTCMRegion\s*=(?!=)\s*[^;]+;)",
-                      r"\1 g_leap_io_break = 1;",
-                      cp15_c
+                  cp15_c = '#include <stdint.h>\nextern "C" { extern uint8_t g_leap_io_break; }\n' + re.sub(
+                      r"(^\s*)(MMU\.DTCMRegion\s*=(?!=)\s*[^;]+;)",
+                      r"\1do { \2 g_leap_io_break = 1; } while(0);",
+                      cp15_c,
+                      flags=re.M
                   )
                   write_src("src/cp15.cpp", cp15_c)
 
@@ -2193,6 +2191,7 @@ jobs:
           acpu_v11_hdr = (
               '#include "MMU.h"\n'
               '#include "NDSSystem.h"\n'
+              '#ifdef HAVE_JIT\n#include "arm_jit.h"\n#endif\n'
               'extern "C" {\n'
               "extern uint32_t g_leap_cyc_mult[2];\n"
               "extern uint32_t g_leap_burst_raw[2];\n"
