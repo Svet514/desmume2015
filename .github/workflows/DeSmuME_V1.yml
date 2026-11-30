@@ -2778,20 +2778,22 @@ jobs:
           hb_b = nds_cpp.index("{", m_hb.start())
           hb_e = find_matching_brace(nds_cpp, hb_b)
           hb_body = nds_cpp[hb_b + 1 : hb_e]
-          rl_repl = (
-              "{ if (g_leap_2d_batch_active && nds.VCount < 191u) { "
-              "const size_t _ro = (g_leap_view_top == (nds.power1.dispswap != 0)) ? 0u : 0x1000u; "
-              "if (nds.VCount == 0u || g_leap_2d_reg_dirty) { memcpy(g_leap_2d_snap[nds.VCount], MMU.ARM9_REG + _ro, 0x58u); g_leap_2d_line_dirty[nds.VCount] = 1u; g_leap_2d_reg_dirty = 0u; } "
-              "} else if (g_leap_2d_batch_active && nds.VCount == 191u) { "
-              "const size_t _ro = (g_leap_view_top == (nds.power1.dispswap != 0)) ? 0u : 0x1000u; "
-              "uint8_t _live_r[0x58]; memcpy(_live_r, MMU.ARM9_REG + _ro, 0x58u); "
-              "if (g_leap_2d_reg_dirty) { memcpy(g_leap_2d_snap[191], _live_r, 0x58u); g_leap_2d_line_dirty[191] = 1u; g_leap_2d_reg_dirty = 0u; } "
-              "uint64_t _tg0 = leap_nds_us(); const u16 _svc = nds.VCount; "
-              "for (u16 _yl = 0u; _yl < 192u; ++_yl) { if (g_leap_2d_line_dirty[_yl]) memcpy(MMU.ARM9_REG + _ro, g_leap_2d_snap[_yl], 0x58u); nds.VCount = _yl; \1 } "
-              "nds.VCount = _svc; memcpy(MMU.ARM9_REG + _ro, _live_r, 0x58u); leap_nds_add_gpu2d((uint32_t)(leap_nds_us() - _tg0)); "
-              "} else if (!g_leap_skip_gpu || nds.VCount >= 192u || (MMU.ARM9_REG[0x67] & 0x80) || g_leap_cap_hold != 0) { "
-              "if ((nds.VCount & 7u) == 0u) { uint64_t _tg0 = leap_nds_us(); \1 leap_nds_add_gpu2d((uint32_t)((leap_nds_us() - _tg0) << 3)); } else { \1 } } }"
-          )
+          def rl_repl(_m):
+              _c = _m.group(1)
+              return (
+                  "{ if (g_leap_2d_batch_active && nds.VCount < 191u) { "
+                  "const size_t _ro = (g_leap_view_top == (nds.power1.dispswap != 0)) ? 0u : 0x1000u; "
+                  "if (nds.VCount == 0u || g_leap_2d_reg_dirty) { memcpy(g_leap_2d_snap[nds.VCount], MMU.ARM9_REG + _ro, 0x58u); g_leap_2d_line_dirty[nds.VCount] = 1u; g_leap_2d_reg_dirty = 0u; } "
+                  "} else if (g_leap_2d_batch_active && nds.VCount == 191u) { "
+                  "const size_t _ro = (g_leap_view_top == (nds.power1.dispswap != 0)) ? 0u : 0x1000u; "
+                  "uint8_t _live_r[0x58]; memcpy(_live_r, MMU.ARM9_REG + _ro, 0x58u); "
+                  "if (g_leap_2d_reg_dirty) { memcpy(g_leap_2d_snap[191], _live_r, 0x58u); g_leap_2d_line_dirty[191] = 1u; g_leap_2d_reg_dirty = 0u; } "
+                  "uint64_t _tg0 = leap_nds_us(); const u16 _svc = nds.VCount; "
+                  f"for (u16 _yl = 0u; _yl < 192u; ++_yl) {{ if (g_leap_2d_line_dirty[_yl]) memcpy(MMU.ARM9_REG + _ro, g_leap_2d_snap[_yl], 0x58u); nds.VCount = _yl; {_c} }} "
+                  "nds.VCount = _svc; memcpy(MMU.ARM9_REG + _ro, _live_r, 0x58u); leap_nds_add_gpu2d((uint32_t)(leap_nds_us() - _tg0)); "
+                  "} else if (!g_leap_skip_gpu || nds.VCount >= 192u || (MMU.ARM9_REG[0x67] & 0x80) || g_leap_cap_hold != 0) { "
+                  f"if ((nds.VCount & 7u) == 0u) {{ uint64_t _tg0 = leap_nds_us(); {_c} leap_nds_add_gpu2d((uint32_t)((leap_nds_us() - _tg0) << 3)); }} else {{ {_c} }} }} }}"
+              )
           hb_body, n_rl = re.subn(r"((?:\bGPU\s*->\s*|\bGPU_)\w*RenderLine\w*\s*\([^;]*\)\s*;)", rl_repl, hb_body)
           assert n_rl >= 1
           hb_top = (
@@ -2816,7 +2818,7 @@ jobs:
           write_src("src/NDSSystem.cpp", nds_hdr + nds_cpp[:nrst_b + 1] + "\n" + fast_cfg_block + nds_cpp[nrst_b + 1:])
 
           nds_after = read_src("src/NDSSystem.cpp")
-          nds_after, n_cstep = re.subn(r"(\bstd::min\s*<\s*s32\s*>\s*\([^,]+,\s*)100(\s*\))", r"\1(g_leap_ipc_sync ? (g_leap_ipc_sync = 0, 128) : 1024)\2", nds_after)
+          nds_after, n_cstep = re.subn(r"(\b(?:std::)?min\s*(?:<[^>]+>)?\s*\([^,()]+,\s*)100(\s*\))", r"\1(g_leap_ipc_sync ? (g_leap_ipc_sync = 0, 128) : 1024)\2", nds_after)
           if n_cstep > 0: write_src("src/NDSSystem.cpp", nds_after)
 
           g3d = read_src("src/gfx3d.cpp")
