@@ -950,7 +950,6 @@ jobs:
           g3d_path = "dsperate_src/src/core/gpu/gpu3d.cpp"
           g3d_raw = open(g3d_path, "r", encoding="utf-8").read()
 
-          # Locate Gpu3D's exact FIFO unpacker method & its remaining-ops field from Gpu3D::write + gpu3d.h
           m_gw_orig = re.search(r"\bvoid\s+Gpu3D::write\s*\(\s*u32\s+(\w+)\s*,\s*u32\s+\w+\s*,\s*u32\s+(\w+)\s*\)\s*\{", g3d_raw)
           assert m_gw_orig
           gw_body, _ = span_block(g3d_raw, m_gw_orig.end())
@@ -965,14 +964,18 @@ jobs:
           m_ffn = re.search(rf"\bvoid\s+Gpu3D::{re.escape(fifo_fn)}\s*\(\s*u32\s+\w+\s*\)\s*\{{", g3d_raw)
           assert m_ffn
           ffn_body, _ = span_block(g3d_raw, m_ffn.end())
-          audit.write(f"[Audit-Gpu3D-{fifo_fn}]\n" + "\n".join(ffn_body.splitlines()[:25]) + "\n")
+          audit.write(f"[Audit-Gpu3D-{fifo_fn}]\n" + "\n".join(ffn_body.splitlines()[:30]) + "\n")
 
           unpack_idle_expr = None
-          for m_if in re.finditer(r"\bif\s*\(\s*(!?\s*[a-zA-Z_]\w*_)\s*(?:==\s*0u?|!=\s*0u?|>=\s*1u?|>\s*0u?)?\s*\)", ffn_body):
-              cand = m_if.group(1).lstrip("!").strip()
-              if cand not in ("cmd_n_", "param_n_", "enabled_") and re.search(rf"\b{re.escape(cand)}\b", g3dh_raw):
-                  unpack_idle_expr = f"({cand} == 0u)"
-                  break
+          m_rem4 = re.search(r"\b([a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*)\s*=\s*4u?\s*;", ffn_body)
+          if m_rem4:
+              unpack_idle_expr = f"({m_rem4.group(1)} == 0)"
+          else:
+              for m_if in re.finditer(r"\bif\s*\(\s*!?\s*([a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*)\s*(?:[!=<>]=\s*0u?|[<>]\s*0u?)?\s*\)", ffn_body):
+                  cand = m_if.group(1).strip()
+                  if cand not in ("cmd_n_", "param_n_", "enabled_"):
+                      unpack_idle_expr = f"({cand} == 0)"
+                      break
           assert unpack_idle_expr is not None, f"Could not resolve unpacker idle field in Gpu3D::{fifo_fn}"
 
           g3d_decls = '''#include "core/nds.h"
@@ -1181,54 +1184,75 @@ jobs:
           r3d_path = "dsperate_src/src/core/gpu/render3d.cpp"
           r3d_raw = open(r3d_path, "r", encoding="utf-8").read()
 
-          # Find 1-arg scanline flush method `void Renderer3D::<flush_fn>(<int/u32/s32> <y>)` containing `std::memcpy(<dst>, ..., 256/SCREEN_W)`
-          flush_fn, flush_m, dst_memcpy, len_memcpy = None, None, None, None
-          for mf in re.finditer(r"\bvoid\s+Renderer3D::(\w+)\s*\(\s*(?:u32|s32|int)\s+(\w+)\s*\)\s*\{", r3d_raw):
+          flush_fn, row_ptr_expr = None, None
+          for mf in re.finditer(r"\bvoid\s+Renderer3D::(\w+)\s*\(\s*(?:const\s+)?(?:u32|s32|int|unsigned|int32_t|uint32_t)\s+(\w+)\s*\)\s*\{", r3d_raw):
+              yv_f = mf.group(2)
               fb, _ = span_block(r3d_raw, mf.end())
-              mm = re.search(r"std::memcpy\s*\(\s*([^,]+),\s*([^,]+),\s*([^)]+)\)", fb)
-              if mm and re.search(rf"\b{re.escape(mf.group(2))}\b", mm.group(1)):
-                  flush_fn, flush_m = mf.group(1), mf
-                  dst_memcpy, len_memcpy = mm.group(1).strip(), mm.group(3).strip()
-                  break
-          assert flush_fn is not None, "Renderer3D scanline flush method with memcpy not matched in render3d.cpp"
+              cand_expr = None
+              mm = re.search(r"(?:std::)?memcpy\s*\(\s*([^,]+),\s*([^,]+),\s*([^)]+)\)", fb)
+              if mm:
+                  cand_expr = mm.group(1).strip()
+              else:
+                  for cp_re in [r"std::copy_n\s*\(\s*([^,]+),\s*([^,]+),\s*([^)]+)\)", r"std::copy\s*\(\s*([^,]+),\s*([^,]+),\s*([^)]+)\)"]:
+                      mc_cp = re.search(cp_re, fb)
+                      if mc_cp:
+                          cand_expr = mc_cp.group(3).strip()
+                          break
+              if not cand_expr:
+                  continue
+              if not re.search(rf"\b{re.escape(yv_f)}\b", cand_expr) and re.match(r"^[a-zA-Z_]\w*$", cand_expr):
+                  m_loc = re.search(rf"\b(?:u32|uint32_t|auto)\s*\*\s*(?:const\s+)?{re.escape(cand_expr)}\s*=\s*([^;]+);", fb)
+                  if m_loc:
+                      cand_expr = m_loc.group(1).strip()
+              if re.search(rf"\b{re.escape(yv_f)}\b", cand_expr):
+                  # Verify no local variable declared inside `fb` is referenced by `cand_expr`
+                  safe_toks = {yv_f, "SCREEN_W", "SCREEN_H", "u32", "s32", "size_t", "uint32_t", "int32_t", "static_cast", "reinterpret_cast", "this", "data"}
+                  uses_local = False
+                  for tok in set(re.findall(r"\b[a-zA-Z_]\w*\b", cand_expr)):
+                      if tok not in safe_toks and re.search(rf"\b(?:u32|s32|int|unsigned|auto|size_t|const)\b[^;{{}}]*\b{re.escape(tok)}\s*=", fb):
+                          uses_local = True
+                          break
+                  if not uses_local:
+                      flush_fn, row_ptr_expr = mf.group(1), cand_expr
+                      audit.write(f"[Audit-Render3d-{flush_fn}]\n" + "\n".join(fb.splitlines()[:25]) + "\n")
+                      break
 
-          # Patch polygon loop inside the Renderer3D scanline rasterizer calling `flush_fn` so odd `y` breaks immediately
           patched_poly_loop = False
-          for mr in re.finditer(r"\bvoid\s+Renderer3D::(\w+)\s*\([^;{}]*\)\s*\{", r3d_raw):
-              if mr.group(1) == flush_fn:
-                  continue
-              rb, re_pos = span_block(r3d_raw, mr.end())
-              if not re.search(rf"\b{re.escape(flush_fn)}\s*\(", rb):
-                  continue
-              for my in re.finditer(r"\bfor\s*\(\s*(?:u32|s32|int)\s+(\w+)\s*=[^{]+\{", rb):
-                  yv = my.group(1)
-                  yb, ye = span_block(rb, my.end())
-                  for mp in re.finditer(r"\bfor\s*\([^{]+\{", yb):
-                      pb, _ = span_block(yb, mp.end())
-                      if re.search(rf"\b{re.escape(yv)}\b", pb) and not re.search(rf"\b{re.escape(flush_fn)}\b", pb):
-                          ins_off = mr.end() + my.end() + mp.end()
-                          skip_odd_poly = f"\n      if (g_leap_r3d_half_y && g_leap_r3d_no_post && !aa_ && (({yv}) & 1) != 0) break;\n"
-                          r3d_raw = r3d_raw[:ins_off] + skip_odd_poly + r3d_raw[ins_off:]
-                          patched_poly_loop = True
+          if flush_fn and row_ptr_expr:
+              for mr in re.finditer(r"\bvoid\s+Renderer3D::(\w+)\s*\([^;{}]*\)\s*\{", r3d_raw):
+                  if mr.group(1) == flush_fn:
+                      continue
+                  rb, _ = span_block(r3d_raw, mr.end())
+                  if not re.search(rf"\b{re.escape(flush_fn)}\s*\(", rb):
+                      continue
+                  for my in re.finditer(r"\bfor\s*\(\s*(?:const\s+)?(?:u32|s32|int|unsigned|int32_t|uint32_t|auto)\s+(\w+)\s*=[^{]+\{", rb):
+                      yv = my.group(1)
+                      yb, _ = span_block(rb, my.end())
+                      for mp in re.finditer(r"\bfor\s*\([^{]+\{", yb):
+                          pb, _ = span_block(yb, mp.end())
+                          if re.search(rf"\b{re.escape(yv)}\b", pb) and not re.search(rf"\b{re.escape(flush_fn)}\s*\(", pb):
+                              ins_off = mr.end() + my.end() + mp.end()
+                              skip_odd_poly = f"\n      if (g_leap_r3d_half_y && g_leap_r3d_no_post && !aa_ && (({yv}) & 1) != 0) break;\n"
+                              r3d_raw = r3d_raw[:ins_off] + skip_odd_poly + r3d_raw[ins_off:]
+                              patched_poly_loop = True
+                              break
+                      if patched_poly_loop:
                           break
                   if patched_poly_loop:
                       break
-              if patched_poly_loop:
-                  break
-          assert patched_poly_loop, f"Polygon loop inside caller of Renderer3D::{flush_fn} not matched"
 
-          # Re-locate `flush_fn` after inserting `skip_odd_poly` and add odd-row L1 memcpy duplication at entry
-          m_fl2 = re.search(rf"\bvoid\s+Renderer3D::{re.escape(flush_fn)}\s*\(\s*(?:u32|s32|int)\s+(\w+)\s*\)\s*\{{", r3d_raw)
-          assert m_fl2
-          y_fl = m_fl2.group(1)
-          prev_dst = re.sub(rf"\b{re.escape(y_fl)}\b", f"({y_fl} - 1)", dst_memcpy)
-          dup_odd_row = (
-              f"\n  if (g_leap_r3d_half_y && g_leap_r3d_no_post && !aa_ && (({y_fl}) & 1) != 0) {{\n"
-              f"    std::memcpy({dst_memcpy}, {prev_dst}, {len_memcpy});\n"
-              f"    return;\n"
-              f"  }}\n"
-          )
-          r3d_raw = r3d_raw[:m_fl2.end()] + dup_odd_row + r3d_raw[m_fl2.end():]
+          if patched_poly_loop:
+              m_fl2 = re.search(rf"\bvoid\s+Renderer3D::{re.escape(flush_fn)}\s*\(\s*(?:const\s+)?(?:u32|s32|int|unsigned|int32_t|uint32_t)\s+(\w+)\s*\)\s*\{{", r3d_raw)
+              assert m_fl2
+              y_fl = m_fl2.group(1)
+              prev_dst = re.sub(rf"\b{re.escape(y_fl)}\b", f"({y_fl} - 1)", row_ptr_expr)
+              dup_odd_row = (
+                  f"\n  if (g_leap_r3d_half_y && g_leap_r3d_no_post && !aa_ && (({y_fl}) & 1) != 0) {{\n"
+                  f"    std::memcpy({row_ptr_expr}, {prev_dst}, 256u * sizeof(u32));\n"
+                  f"    return;\n"
+                  f"  }}\n"
+              )
+              r3d_raw = r3d_raw[:m_fl2.end()] + dup_odd_row + r3d_raw[m_fl2.end():]
 
           r3d_txt = (
               '#include "core/nds.h"\n#include <ctime>\n#include <cstring>\n'
@@ -1255,7 +1279,7 @@ jobs:
               r3d_txt
           )
           open(r3d_path, "w", encoding="utf-8").write(r3d_txt)
-          log_patch(f"[V15-Render3D] Patched half-scanline 256x96->256x192 mode via Renderer3D::{flush_fn} + non-overlapping timer")
+          log_patch(f"[V15-Render3D] flush_fn={flush_fn} half_y_patched={patched_poly_loop} + non-overlapping timer")
 
           # 8. Loop-Head-Only 16-bit Thumb Poll Skipper (idle_loop.cpp)
           il_path = "dsperate_src/src/core/cpu/idle_loop.cpp"
