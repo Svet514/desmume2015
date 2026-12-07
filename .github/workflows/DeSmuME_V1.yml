@@ -96,29 +96,76 @@ jobs:
                           open(p, "w", encoding="utf-8").write(txt)
                           log_patch(f"[CMake] Patched {p}")
 
-          # 2. Stub gl_lean_stub.cpp & Single-Core Inline LineWorker & host_cores() = 1u
-          open("dsperate_src/src/core/gpu/gl/gl_lean_stub.cpp", "w", encoding="utf-8").write("""#include "core/gpu/gl/gl_lean.h"
-          namespace ds::gpu::gl {
-          struct Lean::Impl {};
-          std::unique_ptr<Lean> Lean::create(bool, std::string* why) { if (why) *why = "GLES off"; return nullptr; }
-          Lean::~Lean() = default;
-          vk::GpuPoly* Lean::poly_buffer() { return nullptr; }
-          vk::GpuVert* Lean::vert_buffer() { return nullptr; }
-          u32* Lean::texel_buffer(u32* capacity) { if (capacity) *capacity = 0; return nullptr; }
-          vk::GpuPost* Lean::post_buffer() { return nullptr; }
-          bool Lean::submit(u32, u32, u32, const vk::GpuFrame&) { return false; }
-          void Lean::wait() {}
-          void Lean::wait_all() {}
-          const u32* Lean::output() { return nullptr; }
-          const u32* Lean::frame_ready(u64, bool) { return nullptr; }
-          bool Lean::has_frame() const { return false; }
-          u64 Lean::gpu_ns() const { return 0; }
-          u32 Lean::scale() const { return 1; }
-          u64 Lean::fence_ns() const { return 0; }
-          u32 Lean::draws() const { return 0; }
-          Raster3D::Stats Lean::stats(bool) { return {}; }
-          } // namespace ds::gpu::gl
-          """)
+          # 2. Auto-sync gl_lean_stub.cpp directly from gl_lean.h & Single-Core Inline LineWorker & host_cores() = 1u
+          def sync_gl_lean_stub(hdr_path, stub_path):
+              hdr_txt = open(hdr_path, "r", encoding="utf-8").read()
+              clean = re.sub(r"//[^\n]*", "", hdr_txt)
+              clean = re.sub(r"/\*.*?\*/", "", clean, flags=re.S)
+              m_cls = re.search(r"\bclass\s+Lean\b[^{]*\{", clean)
+              assert m_cls, "class Lean not found in gl_lean.h"
+              cls_body, _ = span_block(clean, m_cls.end())
+              out_chars, i, depth = [], 0, 0
+              while i < len(cls_body):
+                  c = cls_body[i]
+                  if c == '{':
+                      depth += 1
+                      if depth == 1: out_chars.append(" __INLINE_BODY__;")
+                  elif c == '}':
+                      depth -= 1
+                  elif depth == 0:
+                      out_chars.append(c)
+                  i += 1
+              flat = "".join(out_chars)
+              lines = ['#include "core/gpu/gl/gl_lean.h"', 'namespace ds::gpu::gl {']
+              if re.search(r"\bstruct\s+Impl\s*;", flat):
+                  lines.append("struct Lean::Impl {};")
+              n_fns = 0
+              for stmt in flat.split(";"):
+                  s = " ".join(stmt.strip().split())
+                  s = re.sub(r"^(?:(?:public|private|protected)\s*:\s*)+", "", s).strip()
+                  if not s or "__INLINE_BODY__" in s or re.search(r"=\s*(?:default|delete|0)\s*$", s):
+                      continue
+                  if "(" not in s or s.startswith(("using ", "typedef ", "friend ", "struct ", "class ", "enum ")):
+                      continue
+                  if re.match(r"^(?:virtual\s+)?~Lean\s*\(\s*\)", s):
+                      lines.append("Lean::~Lean() = default;"); n_fns += 1; continue
+                  if re.match(r"^(?:explicit\s+)?Lean\s*\(", s):
+                      lines.append("Lean::" + re.sub(r"^explicit\s+", "", s) + " {}"); n_fns += 1; continue
+                  m_fn = re.match(r"^(?P<pre>[^(]+?)\b(?P<name>[A-Za-z_]\w*)\s*\((?P<args>.*)\)\s*(?P<quals>(?:const|noexcept|override|final|\s)*)$", s)
+                  if not m_fn:
+                      continue
+                  ret = re.sub(r"\b(?:static|virtual|inline|explicit|constexpr)\b", "", m_fn.group("pre")).strip()
+                  name = m_fn.group("name")
+                  raw_args = m_fn.group("args").strip()
+                  quals = m_fn.group("quals")
+                  keep_quals = " ".join(q for q in ("const", "noexcept") if re.search(rf"\b{q}\b", quals))
+                  clean_args = []
+                  if raw_args and raw_args != "void":
+                      cur, dp = [], 0
+                      for ch in raw_args + ",":
+                          if ch in "(<": dp += 1; cur.append(ch)
+                          elif ch in ")>": dp -= 1; cur.append(ch)
+                          elif ch == "," and dp == 0:
+                              arg_s = "".join(cur).strip()
+                              eq_i, dp2 = -1, 0
+                              for k, c2 in enumerate(arg_s):
+                                  if c2 in "(<": dp2 += 1
+                                  elif c2 in ")>": dp2 -= 1
+                                  elif c2 == "=" and dp2 == 0: eq_i = k; break
+                              if eq_i >= 0: arg_s = arg_s[:eq_i].strip()
+                              if arg_s: clean_args.append(arg_s)
+                              cur = []
+                          else:
+                              cur.append(ch)
+                  q_str = (" " + keep_quals) if keep_quals else ""
+                  body = "{}" if ret == "void" else "{ return {}; }"
+                  lines.append(f"auto Lean::{name}({', '.join(clean_args)}){q_str} -> {ret} {body}")
+                  n_fns += 1
+              lines.append("} // namespace ds::gpu::gl\n")
+              open(stub_path, "w", encoding="utf-8").write("\n".join(lines))
+              log_patch(f"[GLStub] Auto-generated {n_fns} stub method(s) from gl_lean.h")
+
+          sync_gl_lean_stub("dsperate_src/src/core/gpu/gl/gl_lean.h", "dsperate_src/src/core/gpu/gl/gl_lean_stub.cpp")
 
           open("dsperate_src/src/core/gpu/line_worker.h", "w", encoding="utf-8").write("""#pragma once
           #include "core/handoff_stats.h"
@@ -384,14 +431,26 @@ jobs:
           ioc_path = "dsperate_src/src/core/io/io.cpp"
           ioc_raw = open(ioc_path, "r", encoding="utf-8").read()
 
-          # Resolve exact CpuIo IME / IE / IF field names from io.h / io.cpp
+          # Resolve exact CpuIo IME / IE / IF field names from struct CpuIo in io.h / io.cpp
           ime_f, ie_f, if_f = None, None, None
-          m_irq3 = re.search(r"\bu32\s+(ime\w*)\s*=\s*0u?\s*;\s*u32\s+(ie\w*)\s*=\s*0u?\s*;\s*u32\s+(if\w*)\s*=\s*0u?\s*;", ioh_raw)
-          if m_irq3:
-              ime_f, ie_f, if_f = m_irq3.group(1), m_irq3.group(2), m_irq3.group(3)
-          else:
+          ioh_nocom = re.sub(r"//[^\n]*", "", ioh_raw)
+          m_cio = re.search(r"\bstruct\s+CpuIo\s*\{", ioh_nocom)
+          if m_cio:
+              cio_body, _ = span_block(ioh_nocom, m_cio.end())
+              u32_fields = []
+              for st_line in cio_body.split(";"):
+                  st_s = " ".join(st_line.strip().split())
+                  if st_s.startswith("u32 "):
+                      for part in st_s[4:].split(","):
+                          nm = re.match(r"^([A-Za-z_]\w*)", part.strip())
+                          if nm: u32_fields.append(nm.group(1))
+              for idx_f in range(len(u32_fields) - 2):
+                  if u32_fields[idx_f].startswith("ime") and u32_fields[idx_f + 1].startswith("ie"):
+                      ime_f, ie_f, if_f = u32_fields[idx_f], u32_fields[idx_f + 1], u32_fields[idx_f + 2]
+                      break
+          if not (ime_f and ie_f and if_f):
               for reg_hex, slot in [("208", "ime"), ("210", "ie"), ("214", "if")]:
-                  m_rf = re.search(rf"case\s+(?:0x0*4000{reg_hex}u?|0x0*{reg_hex}u?)\s*:[^;{{}}]*?\bcpu_io\[[^\]]+\]\.(\w+)", ioc_raw)
+                  m_rf = re.search(rf"case\s+(?:0x0*4000{reg_hex}u?|0x0*{reg_hex}u?)\s*:[^;]*?\.([A-Za-z_]\w*)", ioc_raw)
                   if m_rf:
                       if slot == "ime": ime_f = m_rf.group(1)
                       elif slot == "ie": ie_f = m_rf.group(1)
